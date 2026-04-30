@@ -32,6 +32,19 @@ class _NativeWifi {
       return {};
     }
   }
+
+  // Native BSSID-matched BSS Load IE for the connected AP — API 30+ (Android 11+)
+  // Avoids Dart-side BSSID format mismatch by matching entirely within WifiManager.
+  // Returns utilization% (0–100), or null if not available / AP omits BSS Load IE.
+  static Future<int?> connectedChannelUtilization() async {
+    try {
+      final val = await _ch.invokeMethod<int>('getConnectedChannelUtilization');
+      if (val == null || val < 0) return null;
+      return val;
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 class WifiPage extends StatefulWidget {
@@ -44,6 +57,7 @@ class WifiPage extends StatefulWidget {
 class _WifiPageState extends State<WifiPage> {
   String _ssid = '-';
   String _bssid = '';
+  String _connectedSecurity = '';
   int? _rssi;
   int? _linkSpeedMbps;
   WiFiChannelWidth? _connectedChannelWidth;
@@ -52,6 +66,7 @@ class _WifiPageState extends State<WifiPage> {
   int? _estimatedMcs;
   List<WiFiAccessPoint> _nearbyNetworks = [];
   Map<String, int> _channelUtilizationMap = {};
+  int? _connectedUtilPct;
   bool _isScanning = false;
   String? _scanError;
 
@@ -95,6 +110,7 @@ class _WifiPageState extends State<WifiPage> {
       setState(() {
         _ssid = ssid ?? 'Not connected';
         _bssid = bssid ?? '';
+        _connectedSecurity = '';
         _rssi = wifiInfo?.dbm;
         _linkSpeedMbps = wifiInfo?.mbps;
         if (freqCode != null && freqCode > 0) _connectedFrequency = freqCode;
@@ -145,10 +161,12 @@ class _WifiPageState extends State<WifiPage> {
       if (canGet == CanGetScannedResults.yes) {
         final networks = await WiFiScan.instance.getScannedResults();
         final utilMap = await _NativeWifi.channelUtilization();
+        final connUtil = await _NativeWifi.connectedChannelUtilization();
         if (!mounted) return;
         setState(() {
           _nearbyNetworks = networks..sort((a, b) => b.level.compareTo(a.level));
           _channelUtilizationMap = utilMap;
+          _connectedUtilPct = connUtil;
         });
       }
     } catch (e) {
@@ -162,15 +180,17 @@ class _WifiPageState extends State<WifiPage> {
   // Fallback: find connected AP in scan results by BSSID to get channel width + standard
   void _matchConnectedAp() {
     if (_bssid.isEmpty || _bssid == '02:00:00:00:00:00') return;
-    if (_connectedChannelWidth != null && _connectedStandard != WiFiStandards.unkown) return;
     final target = _bssid.toLowerCase();
     for (final ap in _nearbyNetworks) {
       if (ap.bssid.toLowerCase() == target) {
         if (!mounted) return;
         setState(() {
+          _connectedSecurity = _security(ap.capabilities);
           _connectedChannelWidth ??= ap.channelWidth;
           _connectedFrequency ??= ap.frequency;
-          if (_connectedStandard == WiFiStandards.unkown) _connectedStandard = ap.standard;
+          // Always use scan result standard so connected card matches nearby list
+          // (WifiInfo.getWifiStandard = negotiated device standard; ScanResult = AP capability)
+          _connectedStandard = ap.standard;
         });
         return;
       }
@@ -315,15 +335,6 @@ class _WifiPageState extends State<WifiPage> {
     return mcs < labels.length ? labels[mcs] : '-';
   }
 
-  int? _connectedUtil() {
-    if (_bssid.isEmpty || _bssid == '02:00:00:00:00:00') return null;
-    final lower = _bssid.toLowerCase();
-    for (final e in _channelUtilizationMap.entries) {
-      if (e.key.toLowerCase() == lower) return e.value;
-    }
-    return null;
-  }
-
   String _utilizationLabel(int pct) {
     if (pct <= 25) return 'Low load';
     if (pct <= 50) return 'Moderate';
@@ -440,15 +451,38 @@ class _WifiPageState extends State<WifiPage> {
                                   _ssid,
                                   style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                                 ),
-                                Text(
-                                  _bssid.isNotEmpty && _bssid != '02:00:00:00:00:00'
-                                      ? _bssid
-                                      : 'BSSID unavailable',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: Colors.grey.shade500,
-                                    fontFeatures: const [FontFeature.tabularFigures()],
-                                  ),
+                                Row(
+                                  children: [
+                                    Text(
+                                      _bssid.isNotEmpty && _bssid != '02:00:00:00:00:00'
+                                          ? _bssid
+                                          : 'BSSID unavailable',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: Colors.grey.shade500,
+                                        fontFeatures: const [FontFeature.tabularFigures()],
+                                      ),
+                                    ),
+                                    if (_connectedSecurity.isNotEmpty) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                        decoration: BoxDecoration(
+                                          color: Colors.green.shade50,
+                                          borderRadius: BorderRadius.circular(4),
+                                          border: Border.all(color: Colors.green.shade300),
+                                        ),
+                                        child: Text(
+                                          _connectedSecurity,
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            color: Colors.green.shade800,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
                                 ),
                               ],
                             ),
@@ -506,17 +540,16 @@ class _WifiPageState extends State<WifiPage> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: Builder(builder: (ctx) {
-                              final util = _connectedUtil();
-                              final debugSub = util != null
-                                  ? _utilizationLabel(util)
-                                  : _channelUtilizationMap.isEmpty
-                                      ? 'Detect: 0 APs BSS Load IE'
-                                      : 'Detect: ${_channelUtilizationMap.length} APs, BSSID mismatch';
+                              final util = _connectedUtilPct;
                               return _buildStatCard(
                                 label: 'Ch. Utilization',
                                 value: util != null ? '$util%' : 'N/A',
-                                sub: debugSub,
-                                subColor: util != null ? _utilizationColor(util) : Colors.grey.shade500,
+                                sub: util != null
+                                    ? _utilizationLabel(util)
+                                    : 'AP does not broadcast BSS Load IE',
+                                subColor: util != null
+                                    ? _utilizationColor(util)
+                                    : Colors.grey.shade500,
                                 bgColor: const Color(0xFFF3E5F5),
                                 textColor: Colors.deepPurple.shade700,
                               );
