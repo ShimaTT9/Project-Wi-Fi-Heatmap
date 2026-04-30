@@ -20,6 +20,18 @@ class _NativeWifi {
   // Returns -1 on Android 10 and below (handled gracefully as unkown)
   static Future<int?> wifiStandard() =>
       _ch.invokeMethod<int>('getWifiStandard').catchError((_) => null);
+
+  // BSS Load IE channel utilization — API 30+ (Android 11+)
+  // Returns Map<BSSID, utilization%>; empty map on older Android or if AP omits BSS Load IE
+  static Future<Map<String, int>> channelUtilization() async {
+    try {
+      final raw = await _ch.invokeMethod<Map>('getChannelUtilization');
+      if (raw == null) return {};
+      return raw.map((k, v) => MapEntry(k.toString(), (v as num).toInt()));
+    } catch (_) {
+      return {};
+    }
+  }
 }
 
 class WifiPage extends StatefulWidget {
@@ -39,6 +51,7 @@ class _WifiPageState extends State<WifiPage> {
   int? _connectedFrequency;
   int? _estimatedMcs;
   List<WiFiAccessPoint> _nearbyNetworks = [];
+  Map<String, int> _channelUtilizationMap = {};
   bool _isScanning = false;
   String? _scanError;
 
@@ -131,9 +144,11 @@ class _WifiPageState extends State<WifiPage> {
       final canGet = await WiFiScan.instance.canGetScannedResults(askPermissions: false);
       if (canGet == CanGetScannedResults.yes) {
         final networks = await WiFiScan.instance.getScannedResults();
+        final utilMap = await _NativeWifi.channelUtilization();
         if (!mounted) return;
         setState(() {
           _nearbyNetworks = networks..sort((a, b) => b.level.compareTo(a.level));
+          _channelUtilizationMap = utilMap;
         });
       }
     } catch (e) {
@@ -300,6 +315,37 @@ class _WifiPageState extends State<WifiPage> {
     return mcs < labels.length ? labels[mcs] : '-';
   }
 
+  int? _connectedUtil() {
+    if (_bssid.isEmpty || _bssid == '02:00:00:00:00:00') return null;
+    final lower = _bssid.toLowerCase();
+    for (final e in _channelUtilizationMap.entries) {
+      if (e.key.toLowerCase() == lower) return e.value;
+    }
+    return null;
+  }
+
+  String _utilizationLabel(int pct) {
+    if (pct <= 25) return 'Low load';
+    if (pct <= 50) return 'Moderate';
+    if (pct <= 75) return 'High load';
+    return 'Very busy';
+  }
+
+  Color _utilizationColor(int pct) {
+    if (pct <= 25) return Colors.green;
+    if (pct <= 50) return Colors.orange;
+    if (pct <= 75) return Colors.deepOrange;
+    return Colors.red;
+  }
+
+  String _apUtil(String bssid) {
+    final lower = bssid.toLowerCase();
+    for (final e in _channelUtilizationMap.entries) {
+      if (e.key.toLowerCase() == lower) return ' • ${e.value}% util.';
+    }
+    return '';
+  }
+
   // Banner shown when scanning cannot proceed
   Widget _buildScanErrorBanner() {
     String message;
@@ -410,8 +456,9 @@ class _WifiPageState extends State<WifiPage> {
                         ],
                       ),
                       const SizedBox(height: 16),
-                      // Metric row 1: RSSI + Link Speed
+                      // 2×2 metric grid — row 1: RSSI | MCS
                       Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Expanded(
                             child: _buildStatCard(
@@ -426,19 +473,22 @@ class _WifiPageState extends State<WifiPage> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: _buildStatCard(
-                              label: 'Link Speed',
-                              value: _linkSpeedMbps != null ? '$_linkSpeedMbps Mbps' : '-',
-                              sub: '',
-                              subColor: Colors.purple,
-                              bgColor: const Color(0xFFF3EEFF),
-                              textColor: Colors.purple,
+                              label: 'MCS (~est.)',
+                              value: _estimatedMcs != null ? 'MCS $_estimatedMcs' : '-',
+                              sub: _modulationLabel(_estimatedMcs),
+                              subColor: Colors.deepOrange,
+                              bgColor: const Color(0xFFFFF3E0),
+                              textColor: Colors.deepOrange.shade700,
+                              sub2: _linkSpeedMbps != null ? 'Link speed:  $_linkSpeedMbps Mbps' : null,
+                              sub2Color: Colors.orange.shade800,
                             ),
                           ),
                         ],
                       ),
                       const SizedBox(height: 12),
-                      // Metric row 2: Channel Width + MCS Index (estimated)
+                      // 2×2 metric grid — row 2: Channel Width | Ch. Utilization
                       Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Expanded(
                             child: _buildStatCard(
@@ -455,14 +505,22 @@ class _WifiPageState extends State<WifiPage> {
                           ),
                           const SizedBox(width: 12),
                           Expanded(
-                            child: _buildStatCard(
-                              label: 'MCS (~est.)',
-                              value: _estimatedMcs != null ? 'MCS $_estimatedMcs' : '-',
-                              sub: _modulationLabel(_estimatedMcs),
-                              subColor: Colors.deepOrange,
-                              bgColor: const Color(0xFFFFF3E0),
-                              textColor: Colors.deepOrange.shade700,
-                            ),
+                            child: Builder(builder: (ctx) {
+                              final util = _connectedUtil();
+                              final debugSub = util != null
+                                  ? _utilizationLabel(util)
+                                  : _channelUtilizationMap.isEmpty
+                                      ? 'Detect: 0 APs BSS Load IE'
+                                      : 'Detect: ${_channelUtilizationMap.length} APs, BSSID mismatch';
+                              return _buildStatCard(
+                                label: 'Ch. Utilization',
+                                value: util != null ? '$util%' : 'N/A',
+                                sub: debugSub,
+                                subColor: util != null ? _utilizationColor(util) : Colors.grey.shade500,
+                                bgColor: const Color(0xFFF3E5F5),
+                                textColor: Colors.deepPurple.shade700,
+                              );
+                            }),
                           ),
                         ],
                       ),
@@ -550,7 +608,7 @@ class _WifiPageState extends State<WifiPage> {
                                   style: const TextStyle(fontSize: 12),
                                 ),
                                 Text(
-                                  '${_standardLabel(ap.standard)} • ${_channelWidthLabel(ap.channelWidth)}',
+                                  '${_standardLabel(ap.standard)} • ${_channelWidthLabel(ap.channelWidth)}${_apUtil(ap.bssid)}',
                                   style: TextStyle(fontSize: 11, color: Colors.grey.shade500),
                                 ),
                                 Text(
@@ -593,6 +651,8 @@ class _WifiPageState extends State<WifiPage> {
     required Color subColor,
     required Color bgColor,
     required Color textColor,
+    String? sub2,
+    Color? sub2Color,
   }) =>
       Container(
         padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
@@ -605,6 +665,8 @@ class _WifiPageState extends State<WifiPage> {
             Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: textColor)),
             if (sub.isNotEmpty)
               Text(sub, style: TextStyle(fontSize: 11, color: subColor, fontWeight: FontWeight.w600)),
+            if (sub2 != null && sub2.isNotEmpty)
+              Text(sub2, style: TextStyle(fontSize: 11, color: sub2Color ?? subColor, fontWeight: FontWeight.w600)),
           ],
         ),
       );

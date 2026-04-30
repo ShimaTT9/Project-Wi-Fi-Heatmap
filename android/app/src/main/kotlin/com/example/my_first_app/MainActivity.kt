@@ -37,6 +37,34 @@ class MainActivity : FlutterActivity() {
                             result.success(-1)
                         }
                     }
+
+                    // ScanResult.informationElements BSS Load IE (ID=11) — API 30+ (Android 11+)
+                    // Returns Map<BSSID, utilization%> (0–100). Empty map on Android 10 and below.
+                    // BSS Load IE layout: [0–1] station count, [2] channel utilization (0–255), [3–4] admission capacity
+                    "getChannelUtilization" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            val wifiManager =
+                                applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                            val map = HashMap<String, Int>()
+                            for (sr in wifiManager.scanResults) {
+                                for (ie in sr.informationElements) {
+                                    if (ie.id == 11) {
+                                        val buf = ie.bytes
+                                        buf.rewind()
+                                        if (buf.remaining() >= 3) {
+                                            buf.position(2)
+                                            val raw = buf.get().toInt() and 0xFF
+                                            map[sr.BSSID] = raw * 100 / 255
+                                        }
+                                        break
+                                    }
+                                }
+                            }
+                            result.success(map)
+                        } else {
+                            result.success(HashMap<String, Int>())
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
