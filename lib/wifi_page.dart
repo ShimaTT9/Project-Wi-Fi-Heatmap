@@ -1,9 +1,22 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter_internet_signal/flutter_internet_signal.dart';
 import 'package:wifi_scan/wifi_scan.dart';
+
+// Platform channel to read WifiInfo fields that no Flutter package exposes.
+// Requires the native handler registered in MainActivity.kt.
+// Returns null gracefully on any API-level or permission failure.
+class _NativeWifi {
+  static const _ch = MethodChannel('com.example.my_first_app/wifi');
+
+  // WifiInfo.getWifiStandard() — API 30+ (Android 11+), returns 4/5/6/7
+  // Returns -1 on Android 10 and below (handled gracefully as unkown)
+  static Future<int?> wifiStandard() =>
+      _ch.invokeMethod<int>('getWifiStandard').catchError((_) => null);
+}
 
 class WifiPage extends StatefulWidget {
   const WifiPage({super.key});
@@ -14,10 +27,15 @@ class WifiPage extends StatefulWidget {
 
 class _WifiPageState extends State<WifiPage> {
   String _ssid = '-';
+  String _bssid = '';
   int? _rssi;
   int? _linkSpeedMbps;
+  WiFiChannelWidth? _connectedChannelWidth;
+  WiFiStandards _connectedStandard = WiFiStandards.unkown;
+  int? _estimatedMcs;
   List<WiFiAccessPoint> _nearbyNetworks = [];
   bool _isScanning = false;
+  String? _scanError;
 
   final NetworkInfo _networkInfo = NetworkInfo();
   final FlutterInternetSignal _internetSignal = FlutterInternetSignal();
@@ -40,31 +58,69 @@ class _WifiPageState extends State<WifiPage> {
     if (status.isGranted) {
       await _refresh();
       _refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) => _refresh());
+    } else {
+      if (mounted) setState(() => _scanError = 'permission_denied');
     }
   }
 
   Future<void> _refresh() async {
     try {
       final ssid = await _networkInfo.getWifiName();
+      final bssid = await _networkInfo.getWifiBSSID();
       final wifiInfo = await _internetSignal.getWifiSignalInfo();
+
+      // Get WiFi standard from native WifiInfo (API 30+; returns -1 on older devices)
+      final standardCode = await _NativeWifi.wifiStandard();
+
       if (!mounted) return;
       setState(() {
         _ssid = ssid ?? 'Not connected';
+        _bssid = bssid ?? '';
         _rssi = wifiInfo?.dbm;
         _linkSpeedMbps = wifiInfo?.mbps;
+        if (standardCode != null && standardCode >= 0) {
+          _connectedStandard = _decodeStandard(standardCode);
+        }
       });
     } catch (e) {
       debugPrint('refresh error: $e');
     }
     await _scanNearby();
+
+    // BSSID-match fallback: fills channel width / standard if native call failed
+    _matchConnectedAp();
+
+    // Estimate MCS once we have link speed + channel width
+    if (mounted) {
+      setState(() {
+        _estimatedMcs = _estimateMcs(_linkSpeedMbps, _connectedChannelWidth, _connectedStandard);
+      });
+    }
   }
 
   Future<void> _scanNearby() async {
     if (_isScanning) return;
-    if (mounted) setState(() => _isScanning = true);
+    if (mounted) setState(() { _isScanning = true; _scanError = null; });
     try {
       final can = await WiFiScan.instance.canStartScan(askPermissions: true);
-      if (can == CanStartScan.yes) await WiFiScan.instance.startScan();
+      switch (can) {
+        case CanStartScan.yes:
+          await WiFiScan.instance.startScan();
+        case CanStartScan.noLocationServiceDisabled:
+          if (mounted) setState(() => _scanError = 'location_off');
+          return;
+        case CanStartScan.noLocationPermissionDenied:
+        case CanStartScan.noLocationPermissionRequired:
+        case CanStartScan.noLocationPermissionUpgradeAccuracy:
+          if (mounted) setState(() => _scanError = 'permission_denied');
+          return;
+        case CanStartScan.notSupported:
+          if (mounted) setState(() => _scanError = 'not_supported');
+          return;
+        default:
+          if (mounted) setState(() => _scanError = 'failed');
+          return;
+      }
       final canGet = await WiFiScan.instance.canGetScannedResults(askPermissions: false);
       if (canGet == CanGetScannedResults.yes) {
         final networks = await WiFiScan.instance.getScannedResults();
@@ -75,9 +131,80 @@ class _WifiPageState extends State<WifiPage> {
       }
     } catch (e) {
       debugPrint('scan error: $e');
+      if (mounted) setState(() => _scanError = 'failed');
     } finally {
       if (mounted) setState(() => _isScanning = false);
     }
+  }
+
+  // Fallback: find connected AP in scan results by BSSID to get channel width + standard
+  void _matchConnectedAp() {
+    if (_bssid.isEmpty || _bssid == '02:00:00:00:00:00') return;
+    if (_connectedChannelWidth != null && _connectedStandard != WiFiStandards.unkown) return;
+    final target = _bssid.toLowerCase();
+    for (final ap in _nearbyNetworks) {
+      if (ap.bssid.toLowerCase() == target) {
+        if (!mounted) return;
+        setState(() {
+          _connectedChannelWidth ??= ap.channelWidth;
+          if (_connectedStandard == WiFiStandards.unkown) _connectedStandard = ap.standard;
+        });
+        return;
+      }
+    }
+  }
+
+  // Decode native WifiInfo.getWifiStandard() int → WiFiStandards enum
+  WiFiStandards _decodeStandard(int code) {
+    switch (code) {
+      case 1: return WiFiStandards.legacy;
+      case 4: return WiFiStandards.n;
+      case 5: return WiFiStandards.ac;
+      case 6: return WiFiStandards.ax;
+      case 7: return WiFiStandards.ad;
+      default: return WiFiStandards.unkown;
+    }
+  }
+
+  // Estimate MCS index from link speed + channel width + WiFi standard.
+  // Searches 1–4 spatial streams against a standard rate table to find the closest match.
+  int? _estimateMcs(int? mbps, WiFiChannelWidth? width, WiFiStandards standard) {
+    if (mbps == null || width == null || width == WiFiChannelWidth.unkown) return null;
+    final widthIdx = const {
+      WiFiChannelWidth.mhz20: 0,
+      WiFiChannelWidth.mhz40: 1,
+      WiFiChannelWidth.mhz80: 2,
+      WiFiChannelWidth.mhz80Plus80: 2,
+      WiFiChannelWidth.mhz160: 3,
+    }[width] ?? 0;
+    // 1-stream Mbps per MCS index, columns: [20, 40, 80, 160] MHz
+    const rates = [
+      [6.5,  13.5,  29.3,  58.5],   // MCS 0  — BPSK 1/2
+      [13.0, 27.0,  58.5,  117.0],  // MCS 1  — QPSK 1/2
+      [19.5, 40.5,  87.8,  175.5],  // MCS 2  — QPSK 3/4
+      [26.0, 54.0,  117.0, 234.0],  // MCS 3  — 16-QAM 1/2
+      [39.0, 81.0,  175.5, 351.0],  // MCS 4  — 16-QAM 3/4
+      [52.0, 108.0, 234.0, 468.0],  // MCS 5  — 64-QAM 2/3
+      [58.5, 121.5, 263.3, 526.5],  // MCS 6  — 64-QAM 3/4
+      [65.0, 135.0, 292.5, 585.0],  // MCS 7  — 64-QAM 5/6
+      [78.0, 162.0, 351.0, 702.0],  // MCS 8  — 256-QAM 3/4
+      [86.7, 180.0, 390.0, 780.0],  // MCS 9  — 256-QAM 5/6
+      [129.0, 258.1, 540.4, 1080.9], // MCS 10 — 1024-QAM 3/4 (Wi-Fi 6)
+      [143.4, 286.8, 600.4, 1201.0], // MCS 11 — 1024-QAM 5/6 (Wi-Fi 6)
+    ];
+    final maxMcs = standard == WiFiStandards.ax ? 11 : 9;
+    int bestMcs = 0;
+    double bestDiff = double.infinity;
+    for (int streams = 1; streams <= 4; streams++) {
+      for (int mcs = 0; mcs <= maxMcs; mcs++) {
+        final diff = (rates[mcs][widthIdx] * streams - mbps).abs();
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestMcs = mcs;
+        }
+      }
+    }
+    return bestMcs;
   }
 
   // --- Helpers ---
@@ -116,7 +243,6 @@ class _WifiPageState extends State<WifiPage> {
 
   bool _isGoodQuality(int? rssi) => rssi != null && rssi >= -60;
 
-  // Channel number from frequency (MHz)
   String _channel(int freq) {
     if (freq >= 2412 && freq <= 2484) return 'CH ${(freq - 2407) ~/ 5}';
     if (freq >= 5170 && freq <= 5825) return 'CH ${(freq - 5000) ~/ 5}';
@@ -124,20 +250,98 @@ class _WifiPageState extends State<WifiPage> {
     return 'CH ?';
   }
 
-  // Band from frequency
   String _band(int freq) {
     if (freq < 3000) return '2.4 GHz';
     if (freq < 6000) return '5 GHz';
     return '6 GHz';
   }
 
-  // Security from capabilities string
   String _security(String cap) {
     if (cap.contains('WPA3')) return 'WPA3';
     if (cap.contains('WPA2')) return 'WPA2';
     if (cap.contains('WPA')) return 'WPA';
     if (cap.contains('WEP')) return 'WEP';
     return 'Open';
+  }
+
+  String _channelWidthLabel(WiFiChannelWidth? w) {
+    switch (w) {
+      case WiFiChannelWidth.mhz20: return '20 MHz';
+      case WiFiChannelWidth.mhz40: return '40 MHz';
+      case WiFiChannelWidth.mhz80: return '80 MHz';
+      case WiFiChannelWidth.mhz160: return '160 MHz';
+      case WiFiChannelWidth.mhz80Plus80: return '80+80 MHz';
+      default: return '-';
+    }
+  }
+
+  String _standardLabel(WiFiStandards s) {
+    switch (s) {
+      case WiFiStandards.legacy: return 'Wi-Fi 3';
+      case WiFiStandards.n: return 'Wi-Fi 4';
+      case WiFiStandards.ac: return 'Wi-Fi 5';
+      case WiFiStandards.ax: return 'Wi-Fi 6';
+      case WiFiStandards.ad: return 'Wi-Fi AD';
+      default: return '-';
+    }
+  }
+
+  String _modulationLabel(int? mcs) {
+    if (mcs == null) return '-';
+    const labels = ['BPSK', 'QPSK', 'QPSK', '16-QAM', '16-QAM', '64-QAM', '64-QAM', '64-QAM', '256-QAM', '256-QAM', '1024-QAM', '1024-QAM'];
+    return mcs < labels.length ? labels[mcs] : '-';
+  }
+
+  // Banner shown when scanning cannot proceed
+  Widget _buildScanErrorBanner() {
+    String message;
+    String actionLabel;
+    VoidCallback action;
+
+    switch (_scanError) {
+      case 'location_off':
+        message = 'Location Services are OFF. Enable them to scan Wi-Fi networks.';
+        actionLabel = 'Open Settings';
+        action = openAppSettings;
+      case 'permission_denied':
+        message = 'Location permission is required to scan nearby networks.';
+        actionLabel = 'Grant Permission';
+        action = () => Permission.location.request().then((_) => _refresh());
+      case 'not_supported':
+        message = 'Wi-Fi scanning is not supported on this device.';
+        actionLabel = '';
+        action = () {};
+      default:
+        message = 'Scan failed. Pull down to retry.';
+        actionLabel = 'Retry';
+        action = _refresh;
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      decoration: BoxDecoration(
+        color: Colors.orange.shade50,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.orange.shade200),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.warning_amber_rounded, color: Colors.orange.shade700, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(message, style: TextStyle(fontSize: 13, color: Colors.orange.shade900)),
+          ),
+          if (actionLabel.isNotEmpty) ...[
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: action,
+              child: Text(actionLabel, style: const TextStyle(fontSize: 12)),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   @override
@@ -158,15 +362,9 @@ class _WifiPageState extends State<WifiPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // --- Connected Network ---
               const Text(
                 'CONNECTED NETWORK',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: Colors.grey,
-                  letterSpacing: 1.0,
-                ),
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.grey, letterSpacing: 1.0),
               ),
               const SizedBox(height: 8),
               Card(
@@ -183,15 +381,13 @@ class _WifiPageState extends State<WifiPage> {
                           Expanded(
                             child: Text(
                               _ssid,
-                              style: const TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                              ),
+                              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                             ),
                           ),
                         ],
                       ),
                       const SizedBox(height: 16),
+                      // Metric row 1: RSSI + Link Speed
                       Row(
                         children: [
                           Expanded(
@@ -218,25 +414,46 @@ class _WifiPageState extends State<WifiPage> {
                         ],
                       ),
                       const SizedBox(height: 12),
+                      // Metric row 2: Channel Width + MCS Index (estimated)
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildStatCard(
+                              label: 'Channel Width',
+                              value: _channelWidthLabel(_connectedChannelWidth),
+                              sub: _standardLabel(_connectedStandard),
+                              subColor: Colors.teal,
+                              bgColor: const Color(0xFFE0F2F1),
+                              textColor: Colors.teal.shade700,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: _buildStatCard(
+                              label: 'MCS (~est.)',
+                              value: _estimatedMcs != null ? 'MCS $_estimatedMcs' : '-',
+                              sub: _modulationLabel(_estimatedMcs),
+                              subColor: Colors.deepOrange,
+                              bgColor: const Color(0xFFFFF3E0),
+                              textColor: Colors.deepOrange.shade700,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                         decoration: BoxDecoration(
-                          color: _isGoodQuality(_rssi)
-                              ? Colors.green.shade50
-                              : Colors.orange.shade50,
+                          color: _isGoodQuality(_rssi) ? Colors.green.shade50 : Colors.orange.shade50,
                           borderRadius: BorderRadius.circular(10),
                           border: Border.all(
-                            color: _isGoodQuality(_rssi)
-                                ? Colors.green.shade200
-                                : Colors.orange.shade200,
+                            color: _isGoodQuality(_rssi) ? Colors.green.shade200 : Colors.orange.shade200,
                           ),
                         ),
                         child: Row(
                           children: [
                             Icon(
-                              _isGoodQuality(_rssi)
-                                  ? Icons.check_circle
-                                  : Icons.warning_amber_rounded,
+                              _isGoodQuality(_rssi) ? Icons.check_circle : Icons.warning_amber_rounded,
                               color: _isGoodQuality(_rssi) ? Colors.green : Colors.orange,
                               size: 18,
                             ),
@@ -246,9 +463,7 @@ class _WifiPageState extends State<WifiPage> {
                                 _linkQualityMessage(_rssi, _linkSpeedMbps),
                                 style: TextStyle(
                                   fontSize: 13,
-                                  color: _isGoodQuality(_rssi)
-                                      ? Colors.green.shade800
-                                      : Colors.orange.shade800,
+                                  color: _isGoodQuality(_rssi) ? Colors.green.shade800 : Colors.orange.shade800,
                                 ),
                               ),
                             ),
@@ -262,34 +477,23 @@ class _WifiPageState extends State<WifiPage> {
 
               const SizedBox(height: 24),
 
-              // --- Nearby Networks ---
               Row(
                 children: [
                   const Expanded(
                     child: Text(
                       'NEARBY NETWORKS',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.grey,
-                        letterSpacing: 1.0,
-                      ),
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.grey, letterSpacing: 1.0),
                     ),
                   ),
                   if (_isScanning)
-                    const SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
+                    const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                   else
-                    Text(
-                      '${_nearbyNetworks.length} found',
-                      style: const TextStyle(fontSize: 12, color: Colors.grey),
-                    ),
+                    Text('${_nearbyNetworks.length} found', style: const TextStyle(fontSize: 12, color: Colors.grey)),
                 ],
               ),
               const SizedBox(height: 8),
+
+              if (_scanError != null) _buildScanErrorBanner(),
 
               Card(
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
@@ -312,25 +516,28 @@ class _WifiPageState extends State<WifiPage> {
                               ap.ssid.isEmpty ? '(Hidden)' : ap.ssid,
                               style: const TextStyle(fontWeight: FontWeight.w600),
                             ),
-                            subtitle: Text(
-                              '${_channel(ap.frequency)} • ${_band(ap.frequency)} • ${_security(ap.capabilities)}',
-                              style: const TextStyle(fontSize: 12),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${_channel(ap.frequency)} • ${_band(ap.frequency)} • ${_security(ap.capabilities)}',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                                Text(
+                                  '${_standardLabel(ap.standard)} • ${_channelWidthLabel(ap.channelWidth)}',
+                                  style: TextStyle(fontSize: 11, color: Colors.grey.shade500),
+                                ),
+                              ],
                             ),
+                            isThreeLine: true,
                             trailing: Column(
                               mainAxisAlignment: MainAxisAlignment.center,
                               crossAxisAlignment: CrossAxisAlignment.end,
                               children: [
-                                Text(
-                                  '$rssi dBm',
-                                  style: const TextStyle(fontWeight: FontWeight.bold),
-                                ),
+                                Text('$rssi dBm', style: const TextStyle(fontWeight: FontWeight.bold)),
                                 Text(
                                   _signalLabel(rssi),
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: _signalColor(rssi),
-                                    fontWeight: FontWeight.w600,
-                                  ),
+                                  style: TextStyle(fontSize: 12, color: _signalColor(rssi), fontWeight: FontWeight.w600),
                                 ),
                               ],
                             ),
@@ -354,26 +561,16 @@ class _WifiPageState extends State<WifiPage> {
     required Color textColor,
   }) =>
       Container(
-        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
-        decoration: BoxDecoration(
-          color: bgColor,
-          borderRadius: BorderRadius.circular(12),
-        ),
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+        decoration: BoxDecoration(color: bgColor, borderRadius: BorderRadius.circular(12)),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(label, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+            Text(label, style: const TextStyle(fontSize: 11, color: Colors.grey)),
             const SizedBox(height: 4),
-            Text(
-              value,
-              style: TextStyle(
-                fontSize: 22,
-                fontWeight: FontWeight.bold,
-                color: textColor,
-              ),
-            ),
+            Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: textColor)),
             if (sub.isNotEmpty)
-              Text(sub, style: TextStyle(fontSize: 12, color: subColor, fontWeight: FontWeight.w600)),
+              Text(sub, style: TextStyle(fontSize: 11, color: subColor, fontWeight: FontWeight.w600)),
           ],
         ),
       );
