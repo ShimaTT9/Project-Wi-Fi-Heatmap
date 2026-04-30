@@ -12,6 +12,10 @@ import 'package:wifi_scan/wifi_scan.dart';
 class _NativeWifi {
   static const _ch = MethodChannel('com.example.my_first_app/wifi');
 
+  // WifiInfo.getFrequency() — API 21+, works on Android 10
+  static Future<int?> frequency() =>
+      _ch.invokeMethod<int>('getFrequency').catchError((_) => null);
+
   // WifiInfo.getWifiStandard() — API 30+ (Android 11+), returns 4/5/6/7
   // Returns -1 on Android 10 and below (handled gracefully as unkown)
   static Future<int?> wifiStandard() =>
@@ -32,6 +36,7 @@ class _WifiPageState extends State<WifiPage> {
   int? _linkSpeedMbps;
   WiFiChannelWidth? _connectedChannelWidth;
   WiFiStandards _connectedStandard = WiFiStandards.unkown;
+  int? _connectedFrequency;
   int? _estimatedMcs;
   List<WiFiAccessPoint> _nearbyNetworks = [];
   bool _isScanning = false;
@@ -69,7 +74,8 @@ class _WifiPageState extends State<WifiPage> {
       final bssid = await _networkInfo.getWifiBSSID();
       final wifiInfo = await _internetSignal.getWifiSignalInfo();
 
-      // Get WiFi standard from native WifiInfo (API 30+; returns -1 on older devices)
+      // Get frequency (API 21+) and standard (API 30+) from native WifiInfo
+      final freqCode = await _NativeWifi.frequency();
       final standardCode = await _NativeWifi.wifiStandard();
 
       if (!mounted) return;
@@ -78,6 +84,7 @@ class _WifiPageState extends State<WifiPage> {
         _bssid = bssid ?? '';
         _rssi = wifiInfo?.dbm;
         _linkSpeedMbps = wifiInfo?.mbps;
+        if (freqCode != null && freqCode > 0) _connectedFrequency = freqCode;
         if (standardCode != null && standardCode >= 0) {
           _connectedStandard = _decodeStandard(standardCode);
         }
@@ -147,6 +154,7 @@ class _WifiPageState extends State<WifiPage> {
         if (!mounted) return;
         setState(() {
           _connectedChannelWidth ??= ap.channelWidth;
+          _connectedFrequency ??= ap.frequency;
           if (_connectedStandard == WiFiStandards.unkown) _connectedStandard = ap.standard;
         });
         return;
@@ -379,9 +387,24 @@ class _WifiPageState extends State<WifiPage> {
                           Icon(_signalIcon(_rssi), color: purple, size: 22),
                           const SizedBox(width: 8),
                           Expanded(
-                            child: Text(
-                              _ssid,
-                              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _ssid,
+                                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                                ),
+                                Text(
+                                  _bssid.isNotEmpty && _bssid != '02:00:00:00:00:00'
+                                      ? _bssid
+                                      : 'BSSID unavailable',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Colors.grey.shade500,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ],
@@ -421,7 +444,10 @@ class _WifiPageState extends State<WifiPage> {
                             child: _buildStatCard(
                               label: 'Channel Width',
                               value: _channelWidthLabel(_connectedChannelWidth),
-                              sub: _standardLabel(_connectedStandard),
+                              sub: [
+                                if (_connectedFrequency != null) _channel(_connectedFrequency!),
+                                if (_connectedStandard != WiFiStandards.unkown) _standardLabel(_connectedStandard),
+                              ].join(' • '),
                               subColor: Colors.teal,
                               bgColor: const Color(0xFFE0F2F1),
                               textColor: Colors.teal.shade700,
@@ -526,6 +552,14 @@ class _WifiPageState extends State<WifiPage> {
                                 Text(
                                   '${_standardLabel(ap.standard)} • ${_channelWidthLabel(ap.channelWidth)}',
                                   style: TextStyle(fontSize: 11, color: Colors.grey.shade500),
+                                ),
+                                Text(
+                                  ap.bssid,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    color: Colors.grey.shade400,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
                                 ),
                               ],
                             ),
