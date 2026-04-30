@@ -65,6 +65,42 @@ class MainActivity : FlutterActivity() {
                             result.success(HashMap<String, Int>())
                         }
                     }
+                    // Native BSSID lookup for connected AP's BSS Load IE — API 30+ (Android 11+)
+                    // Reads WifiInfo.getBSSID() then finds the matching ScanResult in the same
+                    // WifiManager instance, guaranteeing BSSID format consistency.
+                    // Returns utilization% (0–100), or -1 if unavailable / AP omits BSS Load IE.
+                    "getConnectedChannelUtilization" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            val wifiManager =
+                                applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                            val connBssid = wifiManager.connectionInfo?.bssid?.lowercase() ?: ""
+                            if (connBssid.isEmpty() || connBssid == "02:00:00:00:00:00") {
+                                result.success(-1)
+                                return@setMethodCallHandler
+                            }
+                            var util = -1
+                            outer@ for (sr in wifiManager.scanResults) {
+                                if (sr.BSSID.lowercase() == connBssid) {
+                                    for (ie in sr.informationElements) {
+                                        if (ie.id == 11) {
+                                            val buf = ie.bytes
+                                            buf.rewind()
+                                            if (buf.remaining() >= 3) {
+                                                buf.position(2)
+                                                val raw = buf.get().toInt() and 0xFF
+                                                util = raw * 100 / 255
+                                            }
+                                            break@outer
+                                        }
+                                    }
+                                    break@outer
+                                }
+                            }
+                            result.success(util)
+                        } else {
+                            result.success(-1)
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }

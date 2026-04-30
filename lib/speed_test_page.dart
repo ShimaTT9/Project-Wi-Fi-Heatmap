@@ -1,6 +1,9 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:flutter_internet_speed_test/flutter_internet_speed_test.dart';
+
+enum _Phase { idle, ping, download, upload, done, error }
 
 class SpeedTestPage extends StatefulWidget {
   const SpeedTestPage({super.key});
@@ -10,94 +13,231 @@ class SpeedTestPage extends StatefulWidget {
 }
 
 class _SpeedTestPageState extends State<SpeedTestPage> {
-  final _speedTest = FlutterInternetSpeedTest();
+  double _downloadMbps = 0;
+  double _uploadMbps = 0;
+  int? _pingMs;
 
-  double _downloadSpeed = 0;
-  double _uploadSpeed = 0;
-  int? _ping; // ms
+  int? _pingMin;
+  int? _pingMax;
+  double? _downloadMin;
+  double? _downloadMax;
+  double? _uploadMin;
+  double? _uploadMax;
+
   bool _isTesting = false;
-  double _testProgress = 0;
-  String _currentPhase = '';
+  bool _isPinging = false;
+  double _progress = 0;
+  _Phase _phase = _Phase.idle;
+  Timer? _pingTimer;
+  final HttpClient _pingClient = HttpClient();
 
-  // Ping test: average of 5 socket connections to a reliable host
-  static const _pingHost = 'google.com';
-  static const _pingPort = 80;
-  static const _pingRounds = 5;
+  static const _host = 'speed.cloudflare.com';
 
-  Future<int?> _measurePing() async {
-    final times = <int>[];
-    for (int i = 0; i < _pingRounds; i++) {
+  @override
+  void initState() {
+    super.initState();
+    _measureLivePing();
+    _pingTimer = Timer.periodic(
+      const Duration(milliseconds: 1500),
+      (_) => _measureLivePing(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _pingTimer?.cancel();
+    _pingClient.close(force: true);
+    super.dispose();
+  }
+
+  // ── Live ping ────────────────────────────────────────────────────────────
+
+  Future<void> _measureLivePing() async {
+    if (_isTesting || _isPinging) return;
+    if (mounted) setState(() => _isPinging = true);
+    try {
       final sw = Stopwatch()..start();
-      try {
-        final socket = await Socket.connect(
-          _pingHost,
-          _pingPort,
-          timeout: const Duration(seconds: 3),
-        );
-        sw.stop();
-        socket.destroy();
-        times.add(sw.elapsedMilliseconds);
-      } catch (_) {
-        // skip failed round
+      final req = await _pingClient.getUrl(
+        Uri.https(_host, '/__down', {'bytes': '0'}),
+      );
+      final res = await req.close();
+      await res.drain<void>();
+      sw.stop();
+      final ms = sw.elapsedMilliseconds;
+      if (mounted) {
+        setState(() {
+          _pingMs = ms;
+          if (_pingMin == null || ms < _pingMin!) _pingMin = ms;
+          if (_pingMax == null || ms > _pingMax!) _pingMax = ms;
+        });
       }
+    } catch (_) {
+      if (mounted) setState(() => _pingMs = null);
+    } finally {
+      if (mounted) setState(() => _isPinging = false);
     }
-    if (times.isEmpty) return null;
-    return (times.reduce((a, b) => a + b) / times.length).round();
+  }
+
+  // ── Speed test phases ────────────────────────────────────────────────────
+
+  // Round 0 is TCP+TLS warm-up — discarded. Rounds 1–5 use keep-alive.
+  Future<int?> _runPing() async {
+    final client = HttpClient();
+    final latencies = <int>[];
+    try {
+      for (int i = 0; i < 6; i++) {
+        try {
+          final sw = Stopwatch()..start();
+          final req = await client.getUrl(
+            Uri.https(_host, '/__down', {'bytes': '0'}),
+          );
+          final res = await req.close();
+          await res.drain<void>();
+          sw.stop();
+          if (i > 0) latencies.add(sw.elapsedMilliseconds);
+        } catch (_) {}
+      }
+    } finally {
+      client.close();
+    }
+    if (latencies.isEmpty) return null;
+    latencies.sort();
+    return latencies[latencies.length ~/ 2];
+  }
+
+  // 5 × 5 MB rounds — per-round wall-clock download speed, clean min/max/avg
+  Future<double> _runDownload() async {
+    const rounds = 5;
+    const bytesPerRound = 5000000;
+    final client = HttpClient();
+    double sum = 0;
+    try {
+      for (int i = 0; i < rounds; i++) {
+        if (!mounted) break;
+        final sw = Stopwatch()..start();
+        final req = await client.getUrl(
+          Uri.parse('https://$_host/__down?bytes=$bytesPerRound'),
+        );
+        final res = await req.close();
+        int received = 0;
+        await for (final chunk in res) {
+          received += chunk.length;
+        }
+        sw.stop();
+        final secs = sw.elapsedMilliseconds / 1000;
+        final roundMbps = (received * 8) / (secs * 1e6);
+        sum += roundMbps;
+        if (mounted) {
+          setState(() {
+            _downloadMbps = sum / (i + 1);
+            _progress = (i + 1) / rounds;
+            if (_downloadMin == null || roundMbps < _downloadMin!) _downloadMin = roundMbps;
+            if (_downloadMax == null || roundMbps > _downloadMax!) _downloadMax = roundMbps;
+          });
+        }
+      }
+    } finally {
+      client.close();
+    }
+    return sum / rounds;
+  }
+
+  // 5 × 5 MB rounds — ONE shared HttpClient (keep-alive), per-round wall-clock upload speed
+  Future<double> _runUpload() async {
+    const rounds = 5;
+    const bytesPerRound = 5000000;
+    final data = Uint8List(bytesPerRound);
+    final client = HttpClient();
+    double sum = 0;
+    try {
+      for (int i = 0; i < rounds; i++) {
+        if (!mounted) break;
+        final req = await client.postUrl(Uri.parse('https://$_host/__up'));
+        req.headers.set(HttpHeaders.contentTypeHeader, 'application/octet-stream');
+        req.contentLength = bytesPerRound;
+        final sw = Stopwatch()..start();
+        req.add(data);
+        await req.flush();
+        final res = await req.close();
+        await res.drain<void>();
+        sw.stop();
+        final secs = sw.elapsedMilliseconds / 1000;
+        final roundMbps = (bytesPerRound * 8) / (secs * 1e6);
+        sum += roundMbps;
+        if (mounted) {
+          setState(() {
+            _uploadMbps = sum / (i + 1);
+            _progress = (i + 1) / rounds;
+            if (_uploadMin == null || roundMbps < _uploadMin!) _uploadMin = roundMbps;
+            if (_uploadMax == null || roundMbps > _uploadMax!) _uploadMax = roundMbps;
+          });
+        }
+      }
+    } finally {
+      client.close();
+    }
+    return sum / rounds;
   }
 
   Future<void> _startTest() async {
     setState(() {
-      _downloadSpeed = 0;
-      _uploadSpeed = 0;
-      _ping = null;
-      _testProgress = 0;
+      _downloadMbps = 0;
+      _uploadMbps = 0;
+      _pingMs = null;
+      _pingMin = null;
+      _pingMax = null;
+      _downloadMin = null;
+      _downloadMax = null;
+      _uploadMin = null;
+      _uploadMax = null;
+      _progress = 0;
       _isTesting = true;
-      _currentPhase = 'กำลังวัด Ping...';
+      _phase = _Phase.ping;
     });
+    try {
+      final ping = await _runPing();
+      if (!mounted) return;
+      setState(() {
+        _pingMs = ping;
+        _pingMin = ping;
+        _pingMax = ping;
+        _phase = _Phase.download;
+        _progress = 0;
+      });
 
-    // 1) Ping first
-    final ping = await _measurePing();
-    if (!mounted) return;
-    setState(() {
-      _ping = ping;
-      _currentPhase = 'กำลังวัด Download...';
-    });
+      final dl = await _runDownload();
+      if (!mounted) return;
+      setState(() {
+        _downloadMbps = dl;
+        _phase = _Phase.upload;
+        _progress = 0;
+      });
 
-    // 2) Download + Upload
-    _speedTest.startTesting(
-      onStarted: () {},
-      onCompleted: (TestResult download, TestResult upload) {
-        if (!mounted) return;
-        setState(() {
-          _downloadSpeed = download.transferRate;
-          _uploadSpeed = upload.transferRate;
-          _isTesting = false;
-          _currentPhase = 'เสร็จสิ้น';
-        });
-      },
-      onProgress: (double percent, TestResult data) {
-        if (!mounted) return;
-        setState(() {
-          _testProgress = percent;
-          if (data.type == TestType.download) {
-            _downloadSpeed = data.transferRate;
-            _currentPhase = 'กำลังวัด Download...';
-          }
-          if (data.type == TestType.upload) {
-            _uploadSpeed = data.transferRate;
-            _currentPhase = 'กำลังวัด Upload...';
-          }
-        });
-      },
-      onError: (String errorMessage, String speedTestError) {
-        if (!mounted) return;
-        setState(() {
-          _isTesting = false;
-          _currentPhase = 'เกิดข้อผิดพลาด';
-        });
-      },
-    );
+      final ul = await _runUpload();
+      if (!mounted) return;
+      setState(() {
+        _uploadMbps = ul;
+        _phase = _Phase.done;
+      });
+    } catch (e) {
+      debugPrint('speed test error: $e');
+      if (!mounted) return;
+      setState(() => _phase = _Phase.error);
+    } finally {
+      if (mounted) setState(() => _isTesting = false);
+    }
   }
+
+  // ── Helpers ───────────────────────────────────────────────────────────────
+
+  String _phaseLabel() => switch (_phase) {
+        _Phase.idle => 'Tap to start',
+        _Phase.ping => 'Measuring ping…',
+        _Phase.download => 'Downloading…',
+        _Phase.upload => 'Uploading…',
+        _Phase.done => 'Test complete',
+        _Phase.error => 'Test failed — tap to retry',
+      };
 
   String _pingLabel(int? ms) {
     if (ms == null) return '-';
@@ -115,94 +255,207 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     return Colors.red;
   }
 
+  String _speedQuality(double mbps, {required bool download}) {
+    if (mbps <= 0) return '';
+    if (download) {
+      if (mbps < 5) return 'Poor — basic browsing only';
+      if (mbps < 25) return 'Fair — HD streaming possible';
+      if (mbps < 100) return 'Good — 4K & multiple devices';
+      return 'Excellent — very fast connection';
+    } else {
+      if (mbps < 2) return 'Poor — video calls may struggle';
+      if (mbps < 10) return 'Fair — standard uploads';
+      if (mbps < 50) return 'Good — fast uploads';
+      return 'Excellent — very fast upload';
+    }
+  }
+
+  Color _speedQualityColor(double mbps, {required bool download}) {
+    if (mbps <= 0) return Colors.grey;
+    final thresholds = download ? [5.0, 25.0, 100.0] : [2.0, 10.0, 50.0];
+    if (mbps < thresholds[0]) return Colors.red;
+    if (mbps < thresholds[1]) return Colors.orange;
+    return Colors.green;
+  }
+
+  // ── Build ─────────────────────────────────────────────────────────────────
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final purple = theme.colorScheme.primary;
+    final hasDownloadStats = _downloadMin != null;
+    final hasUploadStats = _uploadMin != null;
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Speed Test'),
-        centerTitle: true,
-      ),
-      body: Padding(
+      appBar: AppBar(title: const Text('Speed Test'), centerTitle: true),
+      body: SingleChildScrollView(
         padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
         child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            // --- Ping card ---
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.cloud, color: Colors.orange.shade400, size: 16),
+                const SizedBox(width: 4),
+                Text(
+                  'Powered by Cloudflare Speed Test',
+                  style: TextStyle(fontSize: 12, color: Colors.grey.shade500),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+
+            // ── Ping card ──────────────────────────────────────────────────
             Card(
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
               child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 24),
-                child: Row(
+                padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 20),
+                child: Column(
                   children: [
-                    Icon(Icons.timer_outlined, color: purple),
-                    const SizedBox(width: 12),
-                    const Text('Ping', style: TextStyle(fontSize: 16, color: Colors.grey)),
-                    const Spacer(),
-                    Text(
-                      _ping != null ? '$_ping ms' : '-',
-                      style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.bold,
-                        color: _pingColor(_ping),
-                      ),
+                    Row(
+                      children: [
+                        Icon(Icons.timer_outlined, color: purple),
+                        const SizedBox(width: 12),
+                        const Text('Ping',
+                            style: TextStyle(fontSize: 16, color: Colors.grey)),
+                        const SizedBox(width: 6),
+                        if (!_isTesting)
+                          _isPinging
+                              ? const SizedBox(
+                                  width: 10,
+                                  height: 10,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: const BoxDecoration(
+                                    color: Colors.green,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                        const Spacer(),
+                        Text(
+                          _pingMs != null ? '$_pingMs ms' : '-',
+                          style: TextStyle(
+                            fontSize: 22,
+                            fontWeight: FontWeight.bold,
+                            color: _pingColor(_pingMs),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          _pingLabel(_pingMs),
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: _pingColor(_pingMs),
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    Text(
-                      _pingLabel(_ping),
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: _pingColor(_ping),
-                        fontWeight: FontWeight.w600,
+                    if (_pingMin != null && _pingMax != null) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          _statChip('Lowest', '$_pingMin ms', Colors.green.shade700),
+                          const SizedBox(width: 24),
+                          _statChip('Highest', '$_pingMax ms', Colors.red.shade400),
+                        ],
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),
             ),
 
-            const SizedBox(height: 24),
+            const SizedBox(height: 20),
 
-            // --- Download / Upload gauges ---
+            // ── Download / Upload live gauges ──────────────────────────────
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceEvenly,
               children: [
-                _buildSpeedGauge('Download', _downloadSpeed, Colors.green, Icons.download),
-                _buildSpeedGauge('Upload', _uploadSpeed, const Color(0xFF6B4FA8), Icons.upload),
+                _buildGauge('Download', _downloadMbps, Colors.green, Icons.download,
+                    download: true),
+                _buildGauge('Upload', _uploadMbps, purple, Icons.upload,
+                    download: false),
               ],
             ),
 
-            const SizedBox(height: 32),
-
-            // --- Progress ---
-            if (_isTesting) ...[
-              Text(_currentPhase, style: const TextStyle(fontSize: 15, color: Colors.grey)),
-              const SizedBox(height: 12),
-              LinearProgressIndicator(
-                value: _currentPhase.contains('Ping') ? null : _testProgress / 100,
-                minHeight: 8,
-                borderRadius: BorderRadius.circular(4),
-              ),
-              const SizedBox(height: 6),
-              if (!_currentPhase.contains('Ping'))
-                Text('${_testProgress.toInt()}%',
-                    style: const TextStyle(fontWeight: FontWeight.bold)),
-            ] else ...[
-              Text(
-                _currentPhase,
-                style: TextStyle(
-                  fontSize: 15,
-                  color: _currentPhase == 'เสร็จสิ้น' ? Colors.green : Colors.grey,
-                  fontWeight: FontWeight.bold,
+            // ── Stats card ────────────────────────────────────────────────
+            if (hasDownloadStats || hasUploadStats) ...[
+              const SizedBox(height: 16),
+              Card(
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      if (hasDownloadStats)
+                        Expanded(
+                          child: _buildSpeedStats(
+                            label: 'Download',
+                            avg: _downloadMbps,
+                            min: _downloadMin!,
+                            max: _downloadMax!,
+                            color: Colors.green,
+                            download: true,
+                          ),
+                        ),
+                      if (hasDownloadStats && hasUploadStats)
+                        Container(width: 1, height: 90, color: Colors.grey.shade200),
+                      if (hasUploadStats)
+                        Expanded(
+                          child: _buildSpeedStats(
+                            label: 'Upload',
+                            avg: _uploadMbps,
+                            min: _uploadMin!,
+                            max: _uploadMax!,
+                            color: purple,
+                            download: false,
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               ),
             ],
 
-            const SizedBox(height: 32),
+            const SizedBox(height: 20),
 
-            // --- Button ---
+            // ── Phase label + progress ─────────────────────────────────────
+            Text(
+              _phaseLabel(),
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: _phase == _Phase.done
+                    ? Colors.green
+                    : _phase == _Phase.error
+                        ? Colors.red
+                        : Colors.grey,
+              ),
+            ),
+            const SizedBox(height: 12),
+            if (_isTesting) ...[
+              LinearProgressIndicator(
+                value: _phase == _Phase.ping ? null : _progress,
+                minHeight: 8,
+                borderRadius: BorderRadius.circular(4),
+              ),
+              const SizedBox(height: 6),
+              if (_phase != _Phase.ping)
+                Text(
+                  '${(_progress * 100).toInt()}%',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+            ],
+
+            const SizedBox(height: 24),
+
+            // ── Start button ───────────────────────────────────────────────
             SizedBox(
               width: double.infinity,
               height: 52,
@@ -210,7 +463,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
                 onPressed: _isTesting ? null : _startTest,
                 icon: const Icon(Icons.speed),
                 label: Text(
-                  _isTesting ? 'กำลังทดสอบ...' : 'เริ่ม Speed Test',
+                  _isTesting ? 'Testing…' : 'Start Speed Test',
                   style: const TextStyle(fontSize: 16),
                 ),
               ),
@@ -221,7 +474,15 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     );
   }
 
-  Widget _buildSpeedGauge(String label, double speed, Color color, IconData icon) =>
+  // ── Widget helpers ────────────────────────────────────────────────────────
+
+  Widget _buildGauge(
+    String label,
+    double speed,
+    Color color,
+    IconData icon, {
+    required bool download,
+  }) =>
       Column(
         children: [
           Icon(icon, color: color, size: 28),
@@ -229,10 +490,65 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
           Text(label, style: const TextStyle(color: Colors.grey, fontSize: 14)),
           const SizedBox(height: 4),
           Text(
-            speed.toStringAsFixed(1),
+            speed > 0 ? speed.toStringAsFixed(1) : '-',
             style: TextStyle(fontSize: 44, fontWeight: FontWeight.bold, color: color),
           ),
           const Text('Mbps', style: TextStyle(color: Colors.grey, fontSize: 13)),
+          if (speed > 0) ...[
+            const SizedBox(height: 4),
+            Text(
+              _speedQuality(speed, download: download).split(' — ').first,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: _speedQualityColor(speed, download: download),
+              ),
+            ),
+          ],
+        ],
+      );
+
+  Widget _buildSpeedStats({
+    required String label,
+    required double avg,
+    required double min,
+    required double max,
+    required Color color,
+    required bool download,
+  }) =>
+      Column(
+        children: [
+          Text(label,
+              style: const TextStyle(
+                  fontSize: 12, color: Colors.grey, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 10),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              _statChip('Lowest', min.toStringAsFixed(1), Colors.blue.shade400),
+              _statChip('Average', avg.toStringAsFixed(1), color),
+              _statChip('Highest', max.toStringAsFixed(1), Colors.orange.shade700),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            _speedQuality(avg, download: download),
+            style: TextStyle(
+              fontSize: 11,
+              color: _speedQualityColor(avg, download: download),
+              fontWeight: FontWeight.w600,
+            ),
+            textAlign: TextAlign.center,
+          ),
+        ],
+      );
+
+  Widget _statChip(String label, String value, Color color) => Column(
+        children: [
+          Text(label, style: const TextStyle(fontSize: 10, color: Colors.grey)),
+          Text(value,
+              style: TextStyle(
+                  fontSize: 13, fontWeight: FontWeight.bold, color: color)),
         ],
       );
 }
