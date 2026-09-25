@@ -39,6 +39,8 @@ dependencies:
   wifi_scan: ^0.4.1
   flutter_internet_signal: ^0.0.43
   image_picker: ^1.1.2
+  pedometer: ^4.2.0
+  flutter_compass: ^0.8.1
 
 dev_dependencies:
   flutter_test:

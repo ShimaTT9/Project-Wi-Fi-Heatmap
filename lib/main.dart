@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'wifi_page.dart';
 import 'speed_test_page.dart';
 import 'mapper_page.dart';
+import 'track_mapper_page.dart';
 
 void main() {
   runApp(
@@ -39,6 +40,7 @@ class _AppShellState extends State<AppShell> {
     WifiPage(),
     SpeedTestPage(),
     MapperPage(),
+    TrackMapperPage(),
   ];
 
   @override
@@ -67,6 +69,11 @@ class _AppShellState extends State<AppShell> {
             icon: Icon(Icons.map_outlined),
             selectedIcon: Icon(Icons.map, color: Colors.white),
             label: 'Mapper',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.directions_walk_outlined),
+            selectedIcon: Icon(Icons.directions_walk, color: Colors.white),
+            label: 'Tracker',
           ),
         ],
       ),
