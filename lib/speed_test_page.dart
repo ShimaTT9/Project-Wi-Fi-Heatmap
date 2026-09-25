@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
@@ -16,6 +17,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
   double _downloadMbps = 0;
   double _uploadMbps = 0;
   int? _pingMs;
+  int? _jitterMs;
 
   int? _pingMin;
   int? _pingMax;
@@ -80,12 +82,12 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
 
   // ── Speed test phases ────────────────────────────────────────────────────
 
-  // Round 0 is TCP+TLS warm-up — discarded. Rounds 1–5 use keep-alive.
-  Future<int?> _runPing() async {
+  // 16 samples (skip first for TCP+TLS warmup), reports median + jitter
+  Future<({int? median, int? jitter})> _runPing() async {
     final client = HttpClient();
     final latencies = <int>[];
     try {
-      for (int i = 0; i < 6; i++) {
+      for (int i = 0; i < 17; i++) {
         try {
           final sw = Stopwatch()..start();
           final req = await client.getUrl(
@@ -100,83 +102,133 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     } finally {
       client.close();
     }
-    if (latencies.isEmpty) return null;
-    latencies.sort();
-    return latencies[latencies.length ~/ 2];
+    if (latencies.isEmpty) return (median: null, jitter: null);
+
+    // Jitter = mean absolute difference between consecutive samples (insertion order)
+    int jitterSum = 0;
+    for (int i = 1; i < latencies.length; i++) {
+      jitterSum += (latencies[i] - latencies[i - 1]).abs();
+    }
+    final jitter = latencies.length > 1 ? jitterSum ~/ (latencies.length - 1) : 0;
+
+    final sorted = List.of(latencies)..sort();
+    return (median: sorted[sorted.length ~/ 2], jitter: jitter);
   }
 
-  // 5 × 5 MB rounds — per-round wall-clock download speed, clean min/max/avg
-  Future<double> _runDownload() async {
-    const rounds = 5;
-    const bytesPerRound = 5000000;
-    final client = HttpClient();
-    double sum = 0;
-    try {
-      for (int i = 0; i < rounds; i++) {
-        if (!mounted) break;
-        final sw = Stopwatch()..start();
+  // ── Parallel stream helpers ───────────────────────────────────────────────
+
+  // Adaptive payload: scale up streams + size based on warmup speed
+  ({int streams, int bytes}) _adaptiveParams(double warmupMbps) {
+    if (warmupMbps < 10) return (streams: 4, bytes: 1000000);
+    if (warmupMbps < 50) return (streams: 4, bytes: 5000000);
+    if (warmupMbps < 200) return (streams: 6, bytes: 10000000);
+    return (streams: 8, bytes: 25000000);
+  }
+
+  // Trimmed mean: drop highest + lowest when ≥ 3 samples
+  double _trimmedMean(List<double> values) {
+    if (values.length <= 2) return values.reduce((a, b) => a + b) / values.length;
+    final sorted = List.of(values)..sort();
+    final trimmed = sorted.sublist(1, sorted.length - 1);
+    return trimmed.reduce((a, b) => a + b) / trimmed.length;
+  }
+
+  Future<double> _parallelDownloadRound(int streams, int bytesPerStream) async {
+    final sw = Stopwatch()..start();
+    final futures = List.generate(streams, (_) async {
+      final client = HttpClient();
+      try {
         final req = await client.getUrl(
-          Uri.parse('https://$_host/__down?bytes=$bytesPerRound'),
+          Uri.parse('https://$_host/__down?bytes=$bytesPerStream'),
         );
         final res = await req.close();
         int received = 0;
         await for (final chunk in res) {
           received += chunk.length;
         }
-        sw.stop();
-        final secs = sw.elapsedMilliseconds / 1000;
-        final roundMbps = (received * 8) / (secs * 1e6);
-        sum += roundMbps;
-        if (mounted) {
-          setState(() {
-            _downloadMbps = sum / (i + 1);
-            _progress = (i + 1) / rounds;
-            if (_downloadMin == null || roundMbps < _downloadMin!) _downloadMin = roundMbps;
-            if (_downloadMax == null || roundMbps > _downloadMax!) _downloadMax = roundMbps;
-          });
-        }
+        return received;
+      } finally {
+        client.close();
       }
-    } finally {
-      client.close();
-    }
-    return sum / rounds;
+    });
+    final results = await Future.wait(futures);
+    sw.stop();
+    final totalBytes = results.fold<int>(0, (a, b) => a + b);
+    final secs = sw.elapsedMilliseconds / 1000;
+    return (totalBytes * 8) / (secs * 1e6);
   }
 
-  // 5 × 5 MB rounds — ONE shared HttpClient (keep-alive), per-round wall-clock upload speed
-  Future<double> _runUpload() async {
-    const rounds = 5;
-    const bytesPerRound = 5000000;
-    final data = Uint8List(bytesPerRound);
-    final client = HttpClient();
-    double sum = 0;
-    try {
-      for (int i = 0; i < rounds; i++) {
-        if (!mounted) break;
+  Future<double> _parallelUploadRound(int streams, int bytesPerStream) async {
+    final data = Uint8List(bytesPerStream);
+    final sw = Stopwatch()..start();
+    final futures = List.generate(streams, (_) async {
+      final client = HttpClient();
+      try {
         final req = await client.postUrl(Uri.parse('https://$_host/__up'));
         req.headers.set(HttpHeaders.contentTypeHeader, 'application/octet-stream');
-        req.contentLength = bytesPerRound;
-        final sw = Stopwatch()..start();
+        req.contentLength = bytesPerStream;
         req.add(data);
         await req.flush();
         final res = await req.close();
         await res.drain<void>();
-        sw.stop();
-        final secs = sw.elapsedMilliseconds / 1000;
-        final roundMbps = (bytesPerRound * 8) / (secs * 1e6);
-        sum += roundMbps;
-        if (mounted) {
-          setState(() {
-            _uploadMbps = sum / (i + 1);
-            _progress = (i + 1) / rounds;
-            if (_uploadMin == null || roundMbps < _uploadMin!) _uploadMin = roundMbps;
-            if (_uploadMax == null || roundMbps > _uploadMax!) _uploadMax = roundMbps;
-          });
-        }
+        return bytesPerStream;
+      } finally {
+        client.close();
       }
-    } finally {
-      client.close();
+    });
+    final results = await Future.wait(futures);
+    sw.stop();
+    final totalBytes = results.fold<int>(0, (a, b) => a + b);
+    final secs = sw.elapsedMilliseconds / 1000;
+    return (totalBytes * 8) / (secs * 1e6);
+  }
+
+  Future<double> _runDownload() async {
+    final warmupMbps = await _parallelDownloadRound(1, 1000000);
+    final params = _adaptiveParams(warmupMbps);
+
+    const rounds = 4;
+    final roundSpeeds = <double>[];
+
+    for (int i = 0; i < rounds; i++) {
+      if (!mounted) break;
+      final mbps = await _parallelDownloadRound(params.streams, params.bytes);
+      roundSpeeds.add(mbps);
+
+      if (mounted) {
+        setState(() {
+          _downloadMbps = _trimmedMean(roundSpeeds);
+          _progress = (i + 1) / rounds;
+          _downloadMin = roundSpeeds.reduce(min);
+          _downloadMax = roundSpeeds.reduce(max);
+        });
+      }
     }
-    return sum / rounds;
+    return _trimmedMean(roundSpeeds);
+  }
+
+  Future<double> _runUpload() async {
+    final warmupMbps = await _parallelUploadRound(1, 1000000);
+    final params = _adaptiveParams(warmupMbps);
+
+    const rounds = 4;
+    final roundSpeeds = <double>[];
+
+    for (int i = 0; i < rounds; i++) {
+      if (!mounted) break;
+      final mbps = await _parallelUploadRound(params.streams, params.bytes);
+      roundSpeeds.add(mbps);
+
+      if (mounted) {
+        setState(() {
+          _uploadMbps = _trimmedMean(roundSpeeds);
+          _progress = (i + 1) / rounds;
+          _uploadMin = roundSpeeds.reduce(min);
+          _uploadMax = roundSpeeds.reduce(max);
+        });
+      }
+    }
+    return _trimmedMean(roundSpeeds);
   }
 
   Future<void> _startTest() async {
@@ -184,6 +236,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       _downloadMbps = 0;
       _uploadMbps = 0;
       _pingMs = null;
+      _jitterMs = null;
       _pingMin = null;
       _pingMax = null;
       _downloadMin = null;
@@ -195,12 +248,13 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       _phase = _Phase.ping;
     });
     try {
-      final ping = await _runPing();
+      final pingResult = await _runPing();
       if (!mounted) return;
       setState(() {
-        _pingMs = ping;
-        _pingMin = ping;
-        _pingMax = ping;
+        _pingMs = pingResult.median;
+        _jitterMs = pingResult.jitter;
+        _pingMin = pingResult.median;
+        _pingMax = pingResult.median;
         _phase = _Phase.download;
         _progress = 0;
       });
@@ -355,13 +409,17 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
                         ),
                       ],
                     ),
-                    if (_pingMin != null && _pingMax != null) ...[
+                    if (_pingMin != null) ...[
                       const SizedBox(height: 10),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           _statChip('Lowest', '$_pingMin ms', Colors.green.shade700),
-                          const SizedBox(width: 24),
+                          if (_jitterMs != null) ...[
+                            const SizedBox(width: 20),
+                            _statChip('Jitter', '$_jitterMs ms', Colors.orange.shade700),
+                          ],
+                          const SizedBox(width: 20),
                           _statChip('Highest', '$_pingMax ms', Colors.red.shade400),
                         ],
                       ),
