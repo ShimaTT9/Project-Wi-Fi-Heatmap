@@ -5,6 +5,7 @@ import 'package:network_info_plus/network_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter_internet_signal/flutter_internet_signal.dart';
 import 'package:wifi_scan/wifi_scan.dart';
+import 'mcs.dart';
 
 // Platform channel to read WifiInfo fields that no Flutter package exposes.
 // Requires the native handler registered in MainActivity.kt.
@@ -63,7 +64,8 @@ class _WifiPageState extends State<WifiPage> {
   WiFiChannelWidth? _connectedChannelWidth;
   WiFiStandards _connectedStandard = WiFiStandards.unkown;
   int? _connectedFrequency;
-  int? _estimatedMcs;
+  int? _negotiatedStandardCode; // WifiInfo.getWifiStandard(): the PHY actually in use
+  McsEstimate? _mcs;
   List<WiFiAccessPoint> _nearbyNetworks = [];
   Map<String, int> _channelUtilizationMap = {};
   int? _connectedUtilPct;
@@ -116,6 +118,7 @@ class _WifiPageState extends State<WifiPage> {
         if (freqCode != null && freqCode > 0) _connectedFrequency = freqCode;
         if (standardCode != null && standardCode >= 0) {
           _connectedStandard = _decodeStandard(standardCode);
+          _negotiatedStandardCode = standardCode;
         }
       });
     } catch (e) {
@@ -127,11 +130,7 @@ class _WifiPageState extends State<WifiPage> {
     _matchConnectedAp();
 
     // Estimate MCS once we have link speed + channel width
-    if (mounted) {
-      setState(() {
-        _estimatedMcs = _estimateMcs(_linkSpeedMbps, _connectedChannelWidth, _connectedStandard);
-      });
-    }
+    if (mounted) setState(() => _mcs = _estimateMcs());
   }
 
   Future<void> _scanNearby() async {
@@ -209,45 +208,48 @@ class _WifiPageState extends State<WifiPage> {
     }
   }
 
-  // Estimate MCS index from link speed + channel width + WiFi standard.
-  // Searches 1–4 spatial streams against a standard rate table to find the closest match.
-  int? _estimateMcs(int? mbps, WiFiChannelWidth? width, WiFiStandards standard) {
-    if (mbps == null || width == null || width == WiFiChannelWidth.unkown) return null;
-    final widthIdx = const {
-      WiFiChannelWidth.mhz20: 0,
-      WiFiChannelWidth.mhz40: 1,
-      WiFiChannelWidth.mhz80: 2,
-      WiFiChannelWidth.mhz80Plus80: 2,
-      WiFiChannelWidth.mhz160: 3,
-    }[width] ?? 0;
-    // 1-stream Mbps per MCS index, columns: [20, 40, 80, 160] MHz
-    const rates = [
-      [6.5,  13.5,  29.3,  58.5],   // MCS 0  — BPSK 1/2
-      [13.0, 27.0,  58.5,  117.0],  // MCS 1  — QPSK 1/2
-      [19.5, 40.5,  87.8,  175.5],  // MCS 2  — QPSK 3/4
-      [26.0, 54.0,  117.0, 234.0],  // MCS 3  — 16-QAM 1/2
-      [39.0, 81.0,  175.5, 351.0],  // MCS 4  — 16-QAM 3/4
-      [52.0, 108.0, 234.0, 468.0],  // MCS 5  — 64-QAM 2/3
-      [58.5, 121.5, 263.3, 526.5],  // MCS 6  — 64-QAM 3/4
-      [65.0, 135.0, 292.5, 585.0],  // MCS 7  — 64-QAM 5/6
-      [78.0, 162.0, 351.0, 702.0],  // MCS 8  — 256-QAM 3/4
-      [86.7, 180.0, 390.0, 780.0],  // MCS 9  — 256-QAM 5/6
-      [129.0, 258.1, 540.4, 1080.9], // MCS 10 — 1024-QAM 3/4 (Wi-Fi 6)
-      [143.4, 286.8, 600.4, 1201.0], // MCS 11 — 1024-QAM 5/6 (Wi-Fi 6)
+  // Work out MCS / streams / guard interval from the link speed with the
+  // 802.11 rate formula (see mcs.dart).
+  McsEstimate? _estimateMcs() {
+    final mbps = _linkSpeedMbps;
+    // Legacy 802.11a/b/g links have no MCS
+    if (mbps == null || _negotiatedStandardCode == 1) return null;
+    return estimateMcs(
+      mbps,
+      negotiated: switch (_negotiatedStandardCode) {
+        4 => Phy.ht,
+        5 => Phy.vht,
+        6 => Phy.he,
+        8 => Phy.eht,
+        _ => null,
+      },
+      apPhy: switch (_connectedStandard) {
+        WiFiStandards.n => Phy.ht,
+        WiFiStandards.ac => Phy.vht,
+        WiFiStandards.ax => Phy.he,
+        _ => null,
+      },
+      apWidthMhz: switch (_connectedChannelWidth) {
+        WiFiChannelWidth.mhz20 => 20,
+        WiFiChannelWidth.mhz40 => 40,
+        WiFiChannelWidth.mhz80 => 80,
+        WiFiChannelWidth.mhz160 || WiFiChannelWidth.mhz80Plus80 => 160,
+        _ => null,
+      },
+      frequencyMhz: _connectedFrequency,
+    );
+  }
+
+  String _streamsLabel(int n) => '$n stream${n > 1 ? 's' : ''}';
+
+  String? _mcsDetails() {
+    final mcs = _mcs;
+    final lines = [
+      if (_linkSpeedMbps != null) 'Link speed:  $_linkSpeedMbps Mbps',
+      if (mcs != null) '${phyLabel(mcs.best.phy)} · ${mcs.best.widthMhz} MHz · ${mcs.best.giUs} µs GI',
+      if (mcs?.alternative case final alt?) 'or MCS ${alt.mcs} × ${_streamsLabel(alt.streams)}',
     ];
-    final maxMcs = standard == WiFiStandards.ax ? 11 : 9;
-    int bestMcs = 0;
-    double bestDiff = double.infinity;
-    for (int streams = 1; streams <= 4; streams++) {
-      for (int mcs = 0; mcs <= maxMcs; mcs++) {
-        final diff = (rates[mcs][widthIdx] * streams - mbps).abs();
-        if (diff < bestDiff) {
-          bestDiff = diff;
-          bestMcs = mcs;
-        }
-      }
-    }
-    return bestMcs;
+    return lines.isEmpty ? null : lines.join('\n');
   }
 
   // --- Helpers ---
@@ -327,12 +329,6 @@ class _WifiPageState extends State<WifiPage> {
       case WiFiStandards.ad: return 'Wi-Fi AD';
       default: return '-';
     }
-  }
-
-  String _modulationLabel(int? mcs) {
-    if (mcs == null) return '-';
-    const labels = ['BPSK', 'QPSK', 'QPSK', '16-QAM', '16-QAM', '64-QAM', '64-QAM', '64-QAM', '256-QAM', '256-QAM', '1024-QAM', '1024-QAM'];
-    return mcs < labels.length ? labels[mcs] : '-';
   }
 
   String _utilizationLabel(int pct) {
@@ -508,12 +504,16 @@ class _WifiPageState extends State<WifiPage> {
                           Expanded(
                             child: _buildStatCard(
                               label: 'MCS (~est.)',
-                              value: _estimatedMcs != null ? 'MCS $_estimatedMcs' : '-',
-                              sub: _modulationLabel(_estimatedMcs),
+                              value: _mcs != null
+                                  ? '${_mcs!.exact ? '' : '≈ '}MCS ${_mcs!.best.mcs}'
+                                  : '-',
+                              sub: _mcs != null
+                                  ? '${_mcs!.best.modulation} · ${_streamsLabel(_mcs!.best.streams)}'
+                                  : '-',
                               subColor: Colors.deepOrange,
                               bgColor: const Color(0xFFFFF3E0),
                               textColor: Colors.deepOrange.shade700,
-                              sub2: _linkSpeedMbps != null ? 'Link speed:  $_linkSpeedMbps Mbps' : null,
+                              sub2: _mcsDetails(),
                               sub2Color: Colors.orange.shade800,
                             ),
                           ),
