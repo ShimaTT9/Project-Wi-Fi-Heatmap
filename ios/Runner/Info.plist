@@ -30,6 +30,10 @@
 	<string>This app counts your steps to track position on the indoor floor plan.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>This app uses the compass to determine your walking direction on the indoor floor plan.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>This app saves exported Wi-Fi heatmaps to your photo library.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>This app saves exported Wi-Fi heatmaps to a SignalScout album.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:flutter_internet_signal/flutter_internet_signal.dart';
 import 'heatmap.dart';
+import 'summary_sheet.dart';
 
 class MapperPage extends StatefulWidget {
   const MapperPage({super.key});
@@ -21,6 +22,7 @@ class _MapperPageState extends State<MapperPage> {
   bool _showGrid = true;
   bool _showHeatmap = true;
   Offset? _probe; // long-press inspection point, relative 0–1 coords
+  double? _floorWidthMeters;
 
   final FlutterInternetSignal _signal = FlutterInternetSignal();
   Timer? _rssiTimer;
@@ -58,7 +60,13 @@ class _MapperPageState extends State<MapperPage> {
       _imageBytes = bytes;
       _imageSize = Size(img.width.toDouble(), img.height.toDouble());
       _points.clear();
+      _floorWidthMeters = null;
     });
+  }
+
+  Future<void> _setScale() async {
+    final result = await askFloorWidthMeters(context, _floorWidthMeters);
+    if (result != null && mounted) setState(() => _floorWidthMeters = result);
   }
 
   Offset _toRelative(Offset local, Size size) => Offset(
@@ -75,13 +83,25 @@ class _MapperPageState extends State<MapperPage> {
       return;
     }
     final rel = _toRelative(details.localPosition, widgetSize);
-    setState(() => _points.add(SignalPoint(rel.dx, rel.dy, _currentRssi!.toDouble())));
+    setState(() => _points.add(
+        SignalPoint(rel.dx, rel.dy, _currentRssi!.toDouble(), DateTime.now())));
   }
 
   void _removeLastPoint() {
     if (_points.isEmpty) return;
     setState(() => _points.removeLast());
   }
+
+  void _openSummary() => showSignalSummary(
+        context,
+        title: 'Wi-Fi Mapper',
+        floorPlan: _imageBytes!,
+        imageSize: _imageSize!,
+        points: _points,
+        widthMeters: _floorWidthMeters,
+        showGrid: _showGrid,
+        showHeatmap: _showHeatmap,
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -93,7 +113,18 @@ class _MapperPageState extends State<MapperPage> {
         title: const Text('Wi-Fi Mapper'),
         centerTitle: true,
         actions: [
+          if (_imageBytes != null)
+            IconButton(
+              icon: const Icon(Icons.upload_file),
+              tooltip: 'Change floor plan',
+              onPressed: _importFloorPlan,
+            ),
           if (_points.isNotEmpty) ...[
+            IconButton(
+              icon: const Icon(Icons.assessment_outlined),
+              tooltip: 'Signal summary & export',
+              onPressed: _openSummary,
+            ),
             IconButton(
               icon: const Icon(Icons.undo),
               tooltip: 'Remove last point',
@@ -137,52 +168,39 @@ class _MapperPageState extends State<MapperPage> {
             ),
           ),
 
+          if (_imageBytes != null)
+            Container(
+              width: double.infinity,
+              color: Colors.grey.shade50,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Wrap(
+                children: [
+                  ActionChip(
+                    avatar: const Icon(Icons.straighten, size: 16),
+                    label: Text(_floorWidthMeters != null
+                        ? 'Scale: ${_floorWidthMeters!.toStringAsFixed(1)} m'
+                        : 'Set Scale'),
+                    onPressed: _setScale,
+                  ),
+                ],
+              ),
+            ),
+
+          if (_imageBytes != null)
+            MapLayerBar(
+              showGrid: _showGrid,
+              showHeatmap: _showHeatmap,
+              onGridChanged: (v) => setState(() => _showGrid = v),
+              onHeatmapChanged: (v) => setState(() => _showHeatmap = v),
+            ),
+
           // ── Floor plan + heatmap ──────────────────────────────────────
           Expanded(
-            child: _imageBytes == null
-                ? _buildPlaceholder()
-                : Stack(
-                    children: [
-                      Positioned.fill(child: _buildMapView()),
-                      Positioned(
-                        top: 16,
-                        right: 16,
-                        child: Column(
-                          children: [
-                            MapLayerToggle(
-                              icon: Icons.grid_on,
-                              label: 'Grid',
-                              selected: _showGrid,
-                              onTap: () => setState(() => _showGrid = !_showGrid),
-                            ),
-                            const SizedBox(height: 8),
-                            MapLayerToggle(
-                              icon: Icons.blur_on,
-                              label: 'Heatmap',
-                              selected: _showHeatmap,
-                              onTap: () => setState(() => _showHeatmap = !_showHeatmap),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+            child: _imageBytes == null ? _buildPlaceholder() : _buildMapView(),
           ),
 
           // ── Legend ────────────────────────────────────────────────────
-          if (_imageBytes != null)
-            HeatmapLegend(
-              trailing: TextButton.icon(
-                onPressed: _importFloorPlan,
-                icon: const Icon(Icons.upload_file, size: 16),
-                label: const Text('Change', style: TextStyle(fontSize: 12)),
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-              ),
-            ),
+          if (_imageBytes != null) const HeatmapLegend(),
         ],
       ),
       floatingActionButton: _imageBytes == null
@@ -243,14 +261,18 @@ class _MapperPageState extends State<MapperPage> {
                       Positioned.fill(
                         child: RepaintBoundary(
                           child: Opacity(
-                            opacity: 0.55,
+                            opacity: kHeatmapOpacity,
                             child: CustomPaint(painter: HeatmapPainter(_points)),
                           ),
                         ),
                       ),
                     if (_showGrid)
-                      const Positioned.fill(
-                        child: RepaintBoundary(child: CustomPaint(painter: GridPainter())),
+                      Positioned.fill(
+                        child: RepaintBoundary(
+                          child: CustomPaint(
+                            painter: GridPainter(widthMeters: _floorWidthMeters),
+                          ),
+                        ),
                       ),
                     // Tap markers
                     for (final p in _points)
@@ -271,7 +293,12 @@ class _MapperPageState extends State<MapperPage> {
                         ),
                       ),
                     if (_probe != null)
-                      SignalProbe(points: _points, rel: _probe!, size: size),
+                      SignalProbe(
+                        points: _points,
+                        rel: _probe!,
+                        size: size,
+                        widthMeters: _floorWidthMeters,
+                      ),
                   ],
                 ),
               );

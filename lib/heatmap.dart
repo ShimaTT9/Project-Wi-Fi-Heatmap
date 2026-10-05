@@ -9,18 +9,26 @@ class SignalPoint {
   final double x; // 0–1 relative to image width
   final double y; // 0–1 relative to image height
   final double rssi;
-  const SignalPoint(this.x, this.y, this.rssi);
+  final DateTime? time; // when it was measured
+  const SignalPoint(this.x, this.y, this.rssi, [this.time]);
 
   @override
   bool operator ==(Object other) =>
-      other is SignalPoint && other.x == x && other.y == y && other.rssi == rssi;
+      other is SignalPoint &&
+      other.x == x &&
+      other.y == y &&
+      other.rssi == rssi &&
+      other.time == time;
 
   @override
-  int get hashCode => Object.hash(x, y, rssi);
+  int get hashCode => Object.hash(x, y, rssi, time);
 }
 
 const double kRssiStrong = -30;
 const double kRssiWeak = -90;
+
+// Heatmap is drawn semi-transparent so the floor plan stays readable
+const double kHeatmapOpacity = 0.55;
 
 // Band centres line up with the Excellent / Good / Fair / Dead-zone thresholds
 const List<(double, Color)> _colorStops = [
@@ -43,12 +51,24 @@ Color rssiColor(double rssi) {
   return _colorStops.last.$2;
 }
 
-String rssiQuality(double rssi) {
-  if (rssi >= -55) return 'Excellent';
-  if (rssi >= -65) return 'Good';
-  if (rssi >= -75) return 'Fair';
-  return 'Dead zone';
-}
+// Quality bands, strongest first: (name, lowest dBm in the band)
+const List<(String, double)> kQualityBands = [
+  ('Excellent', -55),
+  ('Good', -65),
+  ('Fair', -75),
+  ('Dead zone', double.negativeInfinity),
+];
+
+int qualityBand(double rssi) => kQualityBands.indexWhere((b) => rssi >= b.$2);
+
+String rssiQuality(double rssi) => kQualityBands[qualityBand(rssi)].$1;
+
+final LinearGradient rssiLegendGradient = LinearGradient(
+  colors: [for (final (_, c) in _colorStops) c],
+  stops: [
+    for (final (v, _) in _colorStops) (kRssiStrong - v) / (kRssiStrong - kRssiWeak),
+  ],
+);
 
 // Inverse Distance Weighting (power 2). `aspect` = height / width, so distances
 // are measured in real proportions on non-square floor plans.
@@ -152,17 +172,50 @@ const _minCellPx = 28.0;
 String _fmtMeters(double v) =>
     v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
 
+// Lettered cell (e.g. "B3") of a relative point; `aspect` = height / width
+String gridCellLabel(Offset rel, double aspect) {
+  final col = min(_letterColumns - 1, (rel.dx * _letterColumns).floor());
+  final row = (rel.dy * aspect * _letterColumns).floor() + 1;
+  return '${String.fromCharCode(65 + col)}$row';
+}
+
 // Human-readable location of a relative point, matching the grid labels
 String gridPositionLabel(Offset rel, Size size, double? widthMeters) {
-  final spec = _gridSpec(size, widthMeters);
-  if (spec.stepMeters == null) {
-    final col = min(_letterColumns - 1, (rel.dx * _letterColumns).floor());
-    final row = (rel.dy * size.height / spec.cellPx).floor() + 1;
-    return 'Cell ${String.fromCharCode(65 + col)}$row';
+  if (widthMeters == null || widthMeters <= 0) {
+    return 'Cell ${gridCellLabel(rel, size.height / size.width)}';
   }
-  final heightMeters = widthMeters! * size.height / size.width;
+  final heightMeters = widthMeters * size.height / size.width;
   return 'x ${(rel.dx * widthMeters).toStringAsFixed(1)} m, '
       'y ${(rel.dy * heightMeters).toStringAsFixed(1)} m';
+}
+
+// Asks for the floor plan's real-world width, which turns the grid into metres.
+// Returns null if cancelled or invalid.
+Future<double?> askFloorWidthMeters(BuildContext context, double? current) async {
+  final controller = TextEditingController(text: current?.toStringAsFixed(1) ?? '');
+  final result = await showDialog<double>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Set Floor Plan Scale'),
+      content: TextField(
+        controller: controller,
+        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+        autofocus: true,
+        decoration: const InputDecoration(
+          labelText: 'Real-world width (meters)',
+          hintText: 'e.g. 20',
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, double.tryParse(controller.text)),
+          child: const Text('Save'),
+        ),
+      ],
+    ),
+  );
+  return result != null && result > 0 ? result : null;
 }
 
 class GridPainter extends CustomPainter {
@@ -225,6 +278,29 @@ class GridPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(GridPainter old) => old.widthMeters != widthMeters;
+}
+
+// ── Walked path (Tracker PDR trail) ─────────────────────────────────────────
+
+class WalkPathPainter extends CustomPainter {
+  final List<Offset> path; // relative 0–1 coords
+  const WalkPathPainter(this.path);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = Colors.blue.withValues(alpha: 0.7)
+      ..strokeWidth = 3
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round;
+    final scaled = path.map((p) => Offset(p.dx * size.width, p.dy * size.height)).toList();
+    for (var i = 0; i < scaled.length - 1; i++) {
+      canvas.drawLine(scaled[i], scaled[i + 1], paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(WalkPathPainter old) => old.path != path;
 }
 
 // ── Long-press probe: shows the interpolated signal under the finger ────────
@@ -310,44 +386,49 @@ class SignalProbe extends StatelessWidget {
   }
 }
 
-// ── Map layer toggle button (Grid / Heatmap) ─────────────────────────────────
+// ── Grid / Heatmap switches ──────────────────────────────────────────────────
+// Sits in a strip above the floor plan so it never covers the plan or the
+// grid labels.
 
-class MapLayerToggle extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
+class MapLayerBar extends StatelessWidget {
+  final bool showGrid;
+  final bool showHeatmap;
+  final ValueChanged<bool> onGridChanged;
+  final ValueChanged<bool> onHeatmapChanged;
 
-  const MapLayerToggle({
+  const MapLayerBar({
     super.key,
-    required this.icon,
-    required this.label,
-    required this.selected,
-    required this.onTap,
+    required this.showGrid,
+    required this.showHeatmap,
+    required this.onGridChanged,
+    required this.onHeatmapChanged,
   });
 
   @override
   Widget build(BuildContext context) {
-    final primary = Theme.of(context).colorScheme.primary;
-    final fg = selected ? Colors.white : Colors.grey.shade700;
-    return Material(
-      color: selected ? primary : Colors.white.withValues(alpha: 0.92),
-      borderRadius: BorderRadius.circular(8),
-      elevation: 2,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: SizedBox(
-          width: 56,
-          height: 48,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, size: 20, color: fg),
-              Text(label, style: TextStyle(fontSize: 9, color: fg, fontWeight: FontWeight.w600)),
-            ],
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        children: [
+          FilterChip(
+            avatar: const Icon(Icons.grid_on, size: 16),
+            label: const Text('Grid'),
+            selected: showGrid,
+            showCheckmark: false,
+            visualDensity: VisualDensity.compact,
+            onSelected: onGridChanged,
           ),
-        ),
+          const SizedBox(width: 8),
+          FilterChip(
+            avatar: const Icon(Icons.blur_on, size: 16),
+            label: const Text('Heatmap'),
+            selected: showHeatmap,
+            showCheckmark: false,
+            visualDensity: VisualDensity.compact,
+            onSelected: onHeatmapChanged,
+          ),
+        ],
       ),
     );
   }
@@ -359,7 +440,7 @@ class HeatmapLegend extends StatelessWidget {
   final Widget? trailing;
   const HeatmapLegend({super.key, this.trailing});
 
-  static const _ticks = [-30, -40, -50, -60, -70, -80, -90];
+  static const ticks = [-30, -40, -50, -60, -70, -80, -90];
 
   @override
   Widget build(BuildContext context) {
@@ -392,20 +473,14 @@ class HeatmapLegend extends StatelessWidget {
                   height: 10,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(3),
-                    gradient: LinearGradient(
-                      colors: [for (final (_, c) in _colorStops) c],
-                      stops: [
-                        for (final (v, _) in _colorStops)
-                          (kRssiStrong - v) / (kRssiStrong - kRssiWeak),
-                      ],
-                    ),
+                    gradient: rssiLegendGradient,
                   ),
                 ),
                 const SizedBox(height: 2),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    for (final t in _ticks)
+                    for (final t in ticks)
                       Text('$t', style: TextStyle(fontSize: 9, color: grey)),
                   ],
                 ),

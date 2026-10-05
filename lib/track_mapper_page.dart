@@ -5,10 +5,11 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:flutter_internet_signal/flutter_internet_signal.dart';
-import 'package:pedometer/pedometer.dart';
 import 'package:flutter_compass/flutter_compass.dart';
-import 'package:permission_handler/permission_handler.dart';
+import 'package:sensors_plus/sensors_plus.dart';
 import 'heatmap.dart';
+import 'step_detector.dart';
+import 'summary_sheet.dart';
 
 class TrackMapperPage extends StatefulWidget {
   const TrackMapperPage({super.key});
@@ -35,13 +36,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   final List<Offset> _path = [];
   double? _rawHeadingDeg;
   double? _headingOffsetDeg;
-  int? _stepBaseline;
   int _sessionSteps = 0;
 
   final FlutterInternetSignal _signal = FlutterInternetSignal();
   Timer? _rssiTimer;
   StreamSubscription<CompassEvent>? _compassSub;
-  StreamSubscription<StepCount>? _stepSub;
+  StreamSubscription<AccelerometerEvent>? _accelSub;
 
   @override
   void initState() {
@@ -57,7 +57,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   void dispose() {
     _rssiTimer?.cancel();
     _compassSub?.cancel();
-    _stepSub?.cancel();
+    _accelSub?.cancel();
     super.dispose();
   }
 
@@ -90,37 +90,11 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     });
   }
 
-  // Prompt for the floor plan's real-world width so step displacement (meters)
-  // can be converted into relative image coordinates.
+  // The real-world width also converts step displacement (meters) into
+  // relative image coordinates.
   Future<void> _setScale() async {
-    final controller = TextEditingController(
-      text: _floorWidthMeters != null ? _floorWidthMeters!.toStringAsFixed(1) : '',
-    );
-    final result = await showDialog<double>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Set Floor Plan Scale'),
-        content: TextField(
-          controller: controller,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Real-world width (meters)',
-            hintText: 'e.g. 20',
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, double.tryParse(controller.text)),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-    if (result != null && result > 0 && mounted) {
-      setState(() => _floorWidthMeters = result);
-    }
+    final result = await askFloorWidthMeters(context, _floorWidthMeters);
+    if (result != null && mounted) setState(() => _floorWidthMeters = result);
   }
 
   void _toggleSetStart() => setState(() => _settingStart = !_settingStart);
@@ -141,7 +115,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     );
   }
 
-  Future<void> _toggleWalking() async {
+  void _toggleWalking() {
     if (_tracking) {
       _stopWalking();
       return;
@@ -155,33 +129,30 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       );
       return;
     }
-    final status = await Permission.activityRecognition.request();
-    if (!status.isGranted) {
-      if (mounted) {
+    final detector = StepDetector();
+    setState(() {
+      _sessionSteps = 0;
+      _tracking = true;
+    });
+    _accelSub = accelerometerEventStream(samplingPeriod: SensorInterval.gameInterval).listen(
+      (e) {
+        if (detector.add(e.x, e.y, e.z, e.timestamp)) _advance(1);
+      },
+      onError: (_) {
+        _stopWalking();
+        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Step counter permission is required'), duration: Duration(seconds: 2)),
+          const SnackBar(content: Text('Accelerometer not available on this device')),
         );
-      }
-      return;
-    }
-    _stepBaseline = null;
-    _sessionSteps = 0;
-    if (mounted) setState(() => _tracking = true);
-    _stepSub = Pedometer.stepCountStream.listen(_onStepCount, onError: (_) {});
+      },
+      cancelOnError: true,
+    );
   }
 
   void _stopWalking() {
-    _stepSub?.cancel();
-    _stepSub = null;
+    _accelSub?.cancel();
+    _accelSub = null;
     if (mounted) setState(() => _tracking = false);
-  }
-
-  void _onStepCount(StepCount event) {
-    _stepBaseline ??= event.steps;
-    final total = event.steps - _stepBaseline!;
-    final delta = total - _sessionSteps;
-    _sessionSteps = total;
-    if (delta > 0 && _tracking) _advance(delta);
   }
 
   // Dead-reckoning step: move the estimated position by `steps` in the
@@ -203,10 +174,11 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     );
 
     setState(() {
+      _sessionSteps += steps;
       _currentPos = newPos;
       _path.add(newPos);
       if (_currentRssi != null) {
-        _points.add(SignalPoint(newPos.dx, newPos.dy, _currentRssi!.toDouble()));
+        _points.add(SignalPoint(newPos.dx, newPos.dy, _currentRssi!.toDouble(), DateTime.now()));
       }
     });
   }
@@ -244,6 +216,18 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     setState(() => _points.removeLast());
   }
 
+  void _openSummary() => showSignalSummary(
+        context,
+        title: 'Wi-Fi Tracker',
+        floorPlan: _imageBytes!,
+        imageSize: _imageSize!,
+        points: _points,
+        widthMeters: _floorWidthMeters,
+        path: _path,
+        showGrid: _showGrid,
+        showHeatmap: _showHeatmap,
+      );
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -254,7 +238,18 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
         title: const Text('Wi-Fi Tracker'),
         centerTitle: true,
         actions: [
+          if (_imageBytes != null)
+            IconButton(
+              icon: const Icon(Icons.upload_file),
+              tooltip: 'Change floor plan',
+              onPressed: _importFloorPlan,
+            ),
           if (_points.isNotEmpty) ...[
+            IconButton(
+              icon: const Icon(Icons.assessment_outlined),
+              tooltip: 'Signal summary & export',
+              onPressed: _openSummary,
+            ),
             IconButton(
               icon: const Icon(Icons.undo),
               tooltip: 'Remove last point',
@@ -303,50 +298,30 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
           // ── Indoor PDR tracking controls ───────────────────────────────
           if (_imageBytes != null) _buildTrackingControls(),
 
+          if (_imageBytes != null)
+            MapLayerBar(
+              showGrid: _showGrid,
+              showHeatmap: _showHeatmap,
+              onGridChanged: (v) => setState(() => _showGrid = v),
+              onHeatmapChanged: (v) => setState(() => _showHeatmap = v),
+            ),
+
           // ── Floor plan + heatmap ──────────────────────────────────────
           Expanded(
-            child: _imageBytes == null
-                ? _buildPlaceholder()
-                : Stack(
-                    children: [
-                      Positioned.fill(child: _buildMapView()),
-                      Positioned(
-                        top: 16,
-                        right: 16,
-                        child: Column(
-                          children: [
-                            MapLayerToggle(
-                              icon: Icons.grid_on,
-                              label: 'Grid',
-                              selected: _showGrid,
-                              onTap: () => setState(() => _showGrid = !_showGrid),
-                            ),
-                            const SizedBox(height: 8),
-                            MapLayerToggle(
-                              icon: Icons.blur_on,
-                              label: 'Heatmap',
-                              selected: _showHeatmap,
-                              onTap: () => setState(() => _showHeatmap = !_showHeatmap),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+            child: _imageBytes == null ? _buildPlaceholder() : _buildMapView(),
           ),
 
-          // ── Legend ────────────────────────────────────────────────────
+          // ── Legend + walk button (in one row so nothing overlaps) ─────
           if (_imageBytes != null)
             HeatmapLegend(
-              trailing: TextButton.icon(
-                onPressed: _importFloorPlan,
-                icon: const Icon(Icons.upload_file, size: 16),
-                label: const Text('Change', style: TextStyle(fontSize: 12)),
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              trailing: FilledButton.icon(
+                onPressed: _toggleWalking,
+                style: FilledButton.styleFrom(
+                  backgroundColor: _tracking ? Colors.red : null,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                 ),
+                icon: Icon(_tracking ? Icons.stop : Icons.directions_walk),
+                label: Text(_tracking ? 'Stop Walking' : 'Start Walking'),
               ),
             ),
         ],
@@ -357,12 +332,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
               icon: const Icon(Icons.upload_file),
               label: const Text('Import Floor Plan'),
             )
-          : FloatingActionButton.extended(
-              onPressed: _toggleWalking,
-              backgroundColor: _tracking ? Colors.red : null,
-              icon: Icon(_tracking ? Icons.stop : Icons.directions_walk),
-              label: Text(_tracking ? 'Stop Walking' : 'Start Walking'),
-            ),
+          : null,
     );
   }
 
@@ -378,6 +348,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   // ── Indoor PDR setup controls: scale, start point, heading calibration ────
 
   Widget _buildTrackingControls() => Container(
+        width: double.infinity,
         color: Colors.grey.shade50,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Wrap(
@@ -455,7 +426,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                       Positioned.fill(
                         child: RepaintBoundary(
                           child: Opacity(
-                            opacity: 0.55,
+                            opacity: kHeatmapOpacity,
                             child: CustomPaint(painter: HeatmapPainter(_points)),
                           ),
                         ),
@@ -489,7 +460,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                     // Walked path (PDR trail)
                     if (_path.length > 1)
                       Positioned.fill(
-                        child: CustomPaint(painter: _PathPainter(_path)),
+                        child: CustomPaint(painter: WalkPathPainter(_path)),
                       ),
                     // Live PDR position marker
                     if (_currentPos != null)
@@ -529,28 +500,4 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       ),
     );
   }
-
-}
-
-// ── PDR walked-path painter ──────────────────────────────────────────────────
-
-class _PathPainter extends CustomPainter {
-  final List<Offset> path;
-  const _PathPainter(this.path);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = Colors.blue.withValues(alpha: 0.7)
-      ..strokeWidth = 3
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round;
-    final scaled = path.map((p) => Offset(p.dx * size.width, p.dy * size.height)).toList();
-    for (var i = 0; i < scaled.length - 1; i++) {
-      canvas.drawLine(scaled[i], scaled[i + 1], paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(_PathPainter old) => old.path != path;
 }
