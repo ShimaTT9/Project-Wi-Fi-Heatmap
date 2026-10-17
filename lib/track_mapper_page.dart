@@ -4,15 +4,17 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:flutter_internet_signal/flutter_internet_signal.dart';
 import 'package:flutter_compass/flutter_compass.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 import 'heatmap.dart';
 import 'step_detector.dart';
 import 'summary_sheet.dart';
+import 'wifi_link.dart';
 
 class TrackMapperPage extends StatefulWidget {
-  const TrackMapperPage({super.key});
+  // False while another tab is shown or the app is in the background
+  final bool active;
+  const TrackMapperPage({super.key, this.active = true});
 
   @override
   State<TrackMapperPage> createState() => _TrackMapperPageState();
@@ -22,7 +24,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   Uint8List? _imageBytes;
   Size? _imageSize;
   final List<SignalPoint> _points = [];
-  int? _currentRssi;
+  final List<int> _pointPathIndex = []; // where in _path each point was recorded
+  LinkSample? _link; // latest reading of the connected link
   bool _showGrid = true;
   bool _showHeatmap = true;
   Offset? _probe; // long-press inspection point, relative 0–1 coords
@@ -38,34 +41,86 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   double? _headingOffsetDeg;
   int _sessionSteps = 0;
 
-  final FlutterInternetSignal _signal = FlutterInternetSignal();
-  Timer? _rssiTimer;
+  final LinkSampler _sampler = LinkSampler();
+  Timer? _pollTimer;
+  bool _polling = false;
   StreamSubscription<CompassEvent>? _compassSub;
   StreamSubscription<AccelerometerEvent>? _accelSub;
 
   @override
   void initState() {
     super.initState();
-    _refreshRssi();
-    _rssiTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refreshRssi());
-    _compassSub = FlutterCompass.events?.listen((event) {
-      if (mounted && event.heading != null) setState(() => _rawHeadingDeg = event.heading);
-    });
+    _updateSensors();
+  }
+
+  @override
+  void didUpdateWidget(TrackMapperPage old) {
+    super.didUpdateWidget(old);
+    if (widget.active != old.active) _updateSensors();
   }
 
   @override
   void dispose() {
-    _rssiTimer?.cancel();
+    _pollTimer?.cancel();
     _compassSub?.cancel();
     _accelSub?.cancel();
     super.dispose();
   }
 
-  Future<void> _refreshRssi() async {
-    try {
-      final info = await _signal.getWifiSignalInfo();
-      if (mounted) setState(() => _currentRssi = info?.dbm);
-    } catch (_) {}
+  // Compass and RSSI run while the tab is visible, and keep running during a
+  // walk even if the user switches to another tab
+  void _updateSensors() {
+    final needed = widget.active || _tracking;
+    if (needed && _pollTimer == null) {
+      _poll();
+      _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) => _poll());
+      _compassSub = FlutterCompass.events?.listen(_onCompass);
+    } else if (!needed && _pollTimer != null) {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+      _compassSub?.cancel();
+      _compassSub = null;
+    }
+  }
+
+  Future<void> _poll() async {
+    if (_polling) return;
+    _polling = true;
+    final reading = await _sampler.read();
+    _polling = false;
+    if (!mounted) return;
+    final previous = _link;
+    if (widget.active && (previous?.rssi != reading?.rssi || previous?.bssid != reading?.bssid)) {
+      setState(() => _link = reading);
+    } else {
+      _link = reading;
+    }
+    // Snackbars would show on the visible tab, so only while this one is shown
+    if (widget.active && (_tracking || _points.isNotEmpty)) {
+      final roam = roamMessage(previous, reading);
+      if (roam != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(roam), duration: const Duration(seconds: 2)),
+        );
+      }
+    }
+  }
+
+  // About 33 events per second: redraw only when the arrow visibly turns
+  void _onCompass(CompassEvent event) {
+    final heading = event.heading;
+    if (heading == null) return;
+    final previous = _rawHeadingDeg;
+    if (mounted && widget.active && (previous == null || _angleBetween(previous, heading) >= 1)) {
+      setState(() => _rawHeadingDeg = heading);
+    } else {
+      _rawHeadingDeg = heading;
+    }
+  }
+
+  static double _angleBetween(double a, double b) {
+    final d = (a - b).abs() % 360;
+    return d > 180 ? 360 - d : d;
   }
 
   // FR-10: Import floor plan from device storage
@@ -82,6 +137,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       _imageBytes = bytes;
       _imageSize = Size(img.width.toDouble(), img.height.toDouble());
       _points.clear();
+      _pointPathIndex.clear();
       _floorWidthMeters = null;
       _currentPos = null;
       _path.clear();
@@ -152,7 +208,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   void _stopWalking() {
     _accelSub?.cancel();
     _accelSub = null;
-    if (mounted) setState(() => _tracking = false);
+    if (!mounted) {
+      _tracking = false;
+      return;
+    }
+    setState(() => _tracking = false);
+    _updateSensors();
   }
 
   // Dead-reckoning step: move the estimated position by `steps` in the
@@ -173,12 +234,14 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       (pos.dy + dry).clamp(0.0, 1.0),
     );
 
+    final link = _link;
     setState(() {
       _sessionSteps += steps;
       _currentPos = newPos;
       _path.add(newPos);
-      if (_currentRssi != null) {
-        _points.add(SignalPoint(newPos.dx, newPos.dy, _currentRssi!.toDouble(), DateTime.now()));
+      if (link != null) {
+        _points.add(SignalPoint.fromReadings(newPos.dx, newPos.dy, [link], time: DateTime.now()));
+        _pointPathIndex.add(_path.length - 1);
       }
     });
   }
@@ -211,9 +274,15 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     }
   }
 
+  // Removes the last point together with the path walked since the point
+  // before it; the position steps back there, so a walk continues from it
   void _removeLastPoint() {
     if (_points.isEmpty) return;
-    setState(() => _points.removeLast());
+    setState(() {
+      _points.removeLast();
+      _path.removeRange(_pointPathIndex.removeLast(), _path.length);
+      if (_path.isNotEmpty) _currentPos = _path.last;
+    });
   }
 
   void _openSummary() => showSignalSummary(
@@ -260,6 +329,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
               tooltip: 'Clear all',
               onPressed: () => setState(() {
                 _points.clear();
+                _pointPathIndex.clear();
                 _path.clear();
                 if (_currentPos != null) _path.add(_currentPos!);
               }),
@@ -277,7 +347,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
               children: [
                 Icon(
                   Icons.wifi,
-                  color: _currentRssi != null ? rssiColor(_currentRssi!.toDouble()) : Colors.grey,
+                  color: _link != null ? rssiColor(_link!.rssi.toDouble()) : Colors.grey,
                   size: 18,
                 ),
                 const SizedBox(width: 8),
@@ -337,12 +407,14 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   }
 
   String _statusText() {
-    if (_currentRssi == null) return 'No Wi-Fi signal detected';
+    final link = _link;
+    if (link == null) return 'No Wi-Fi signal detected';
+    final rssi = 'RSSI: ${link.rssi} dBm${link.bssid == null ? '' : ' · AP …${shortBssid(link.bssid!)}'}';
     if (_tracking) {
       final distance = _sessionSteps * _strideMeters;
-      return 'RSSI: $_currentRssi dBm — Walking: $_sessionSteps steps (${distance.toStringAsFixed(1)} m)';
+      return '$rssi — Walking: $_sessionSteps steps (${distance.toStringAsFixed(1)} m)';
     }
-    return 'RSSI: $_currentRssi dBm — set up, then Start Walking';
+    return '$rssi — set up, then Start Walking';
   }
 
   // ── Indoor PDR setup controls: scale, start point, heading calibration ────

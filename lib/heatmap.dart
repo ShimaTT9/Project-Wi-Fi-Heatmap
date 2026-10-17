@@ -3,26 +3,9 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'signal_point.dart';
 
-@immutable
-class SignalPoint {
-  final double x; // 0–1 relative to image width
-  final double y; // 0–1 relative to image height
-  final double rssi;
-  final DateTime? time; // when it was measured
-  const SignalPoint(this.x, this.y, this.rssi, [this.time]);
-
-  @override
-  bool operator ==(Object other) =>
-      other is SignalPoint &&
-      other.x == x &&
-      other.y == y &&
-      other.rssi == rssi &&
-      other.time == time;
-
-  @override
-  int get hashCode => Object.hash(x, y, rssi, time);
-}
+export 'signal_point.dart';
 
 const double kRssiStrong = -30;
 const double kRssiWeak = -90;

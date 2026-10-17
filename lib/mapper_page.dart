@@ -3,12 +3,14 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:flutter_internet_signal/flutter_internet_signal.dart';
 import 'heatmap.dart';
 import 'summary_sheet.dart';
+import 'wifi_link.dart';
 
 class MapperPage extends StatefulWidget {
-  const MapperPage({super.key});
+  // False while another tab is shown or the app is in the background
+  final bool active;
+  const MapperPage({super.key, this.active = true});
 
   @override
   State<MapperPage> createState() => _MapperPageState();
@@ -18,33 +20,97 @@ class _MapperPageState extends State<MapperPage> {
   Uint8List? _imageBytes;
   Size? _imageSize;
   final List<SignalPoint> _points = [];
-  int? _currentRssi;
+  LinkSample? _link; // latest reading of the connected link
+  SpotMeasurement? _measuring; // the tapped spot being measured
   bool _showGrid = true;
   bool _showHeatmap = true;
   Offset? _probe; // long-press inspection point, relative 0–1 coords
   double? _floorWidthMeters;
 
-  final FlutterInternetSignal _signal = FlutterInternetSignal();
-  Timer? _rssiTimer;
+  final LinkSampler _sampler = LinkSampler();
+  Timer? _pollTimer;
+  bool _polling = false;
+
+  // Faster than Android's own RSSI refresh, so a new value is seen promptly
+  static const _pollInterval = Duration(milliseconds: 500);
 
   @override
   void initState() {
     super.initState();
-    _refreshRssi();
-    _rssiTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refreshRssi());
+    if (widget.active) _startPolling();
+  }
+
+  @override
+  void didUpdateWidget(MapperPage old) {
+    super.didUpdateWidget(old);
+    if (widget.active == old.active) return;
+    if (widget.active) {
+      _startPolling();
+    } else {
+      _stopPolling();
+      // Readings from after the user left the tab would not belong to the spot
+      _measuring = null;
+    }
   }
 
   @override
   void dispose() {
-    _rssiTimer?.cancel();
+    _stopPolling();
     super.dispose();
   }
 
-  Future<void> _refreshRssi() async {
-    try {
-      final info = await _signal.getWifiSignalInfo();
-      if (mounted) setState(() => _currentRssi = info?.dbm);
-    } catch (_) {}
+  void _startPolling() {
+    _pollTimer?.cancel();
+    _poll();
+    _pollTimer = Timer.periodic(_pollInterval, (_) => _poll());
+  }
+
+  void _stopPolling() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+  }
+
+  Future<void> _poll() async {
+    if (_polling) return;
+    _polling = true;
+    final reading = await _sampler.read();
+    _polling = false;
+    if (!mounted) return;
+
+    final previous = _link;
+    final measuring = _measuring;
+    if (measuring == null) {
+      if (previous?.rssi == reading?.rssi && previous?.bssid == reading?.bssid) {
+        _link = reading;
+      } else {
+        setState(() => _link = reading);
+      }
+    } else if (reading == null) {
+      setState(() {
+        _link = null;
+        _measuring = null;
+      });
+      _snack('Wi-Fi disconnected — point not recorded');
+    } else {
+      setState(() {
+        _link = reading;
+        if (measuring.add(reading)) {
+          _points.add(measuring.toPoint());
+          _measuring = null;
+        }
+      });
+    }
+
+    if (_points.isNotEmpty || _measuring != null) {
+      final roam = roamMessage(previous, reading);
+      if (roam != null) _snack(roam);
+    }
+  }
+
+  void _snack(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+    );
   }
 
   // FR-10: Import floor plan from device storage
@@ -60,6 +126,7 @@ class _MapperPageState extends State<MapperPage> {
       _imageBytes = bytes;
       _imageSize = Size(img.width.toDouble(), img.height.toDouble());
       _points.clear();
+      _measuring = null;
       _floorWidthMeters = null;
     });
   }
@@ -74,20 +141,27 @@ class _MapperPageState extends State<MapperPage> {
         (local.dy / size.height).clamp(0.0, 1.0),
       );
 
-  // FR-11: Record RSSI at tapped location
+  // FR-11: A tap starts a measurement at that spot; the point is added once
+  // fresh readings are in (see SpotMeasurement)
   void _onTapUp(TapUpDetails details, Size widgetSize) {
-    if (_currentRssi == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No Wi-Fi signal detected'), duration: Duration(seconds: 1)),
-      );
+    if (_measuring != null) {
+      _snack('Still measuring the last point — hold still');
+      return;
+    }
+    if (_link == null) {
+      _snack('No Wi-Fi signal detected');
       return;
     }
     final rel = _toRelative(details.localPosition, widgetSize);
-    setState(() => _points.add(
-        SignalPoint(rel.dx, rel.dy, _currentRssi!.toDouble(), DateTime.now())));
+    setState(() => _measuring = SpotMeasurement(rel, DateTime.now(), _link));
   }
 
-  void _removeLastPoint() {
+  // Cancels a measurement in progress, otherwise removes the last point
+  void _undo() {
+    if (_measuring != null) {
+      setState(() => _measuring = null);
+      return;
+    }
     if (_points.isEmpty) return;
     setState(() => _points.removeLast());
   }
@@ -103,10 +177,24 @@ class _MapperPageState extends State<MapperPage> {
         showHeatmap: _showHeatmap,
       );
 
+  String _statusText() {
+    final measuring = _measuring;
+    if (measuring != null) {
+      return measuring.waitingForFresh
+          ? 'Measuring… waiting for a fresh reading — hold still'
+          : 'Measuring… ${measuring.readingCount} readings — hold still';
+    }
+    final link = _link;
+    if (link == null) return 'No Wi-Fi signal detected';
+    final ap = link.bssid == null ? '' : ' · AP …${shortBssid(link.bssid!)}';
+    return 'RSSI: ${link.rssi} dBm$ap — tap to record, long-press to inspect';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final purple = theme.colorScheme.primary;
+    final link = _link;
 
     return Scaffold(
       appBar: AppBar(
@@ -119,21 +207,25 @@ class _MapperPageState extends State<MapperPage> {
               tooltip: 'Change floor plan',
               onPressed: _importFloorPlan,
             ),
-          if (_points.isNotEmpty) ...[
+          if (_points.isNotEmpty)
             IconButton(
               icon: const Icon(Icons.assessment_outlined),
               tooltip: 'Signal summary & export',
               onPressed: _openSummary,
             ),
+          if (_points.isNotEmpty || _measuring != null) ...[
             IconButton(
               icon: const Icon(Icons.undo),
-              tooltip: 'Remove last point',
-              onPressed: _removeLastPoint,
+              tooltip: _measuring != null ? 'Cancel measurement' : 'Remove last point',
+              onPressed: _undo,
             ),
             IconButton(
               icon: const Icon(Icons.delete_outline),
               tooltip: 'Clear all',
-              onPressed: () => setState(() => _points.clear()),
+              onPressed: () => setState(() {
+                _points.clear();
+                _measuring = null;
+              }),
             ),
           ],
         ],
@@ -148,15 +240,13 @@ class _MapperPageState extends State<MapperPage> {
               children: [
                 Icon(
                   Icons.wifi,
-                  color: _currentRssi != null ? rssiColor(_currentRssi!.toDouble()) : Colors.grey,
+                  color: link != null ? rssiColor(link.rssi.toDouble()) : Colors.grey,
                   size: 18,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    _currentRssi != null
-                        ? 'RSSI: $_currentRssi dBm — tap to record, long-press to inspect'
-                        : 'No Wi-Fi signal detected',
+                    _statusText(),
                     style: TextStyle(fontSize: 13, color: Colors.grey.shade700),
                   ),
                 ),
@@ -235,6 +325,7 @@ class _MapperPageState extends State<MapperPage> {
 
   Widget _buildMapView() {
     final aspect = _imageSize!.width / _imageSize!.height;
+    final measuring = _measuring;
     return SingleChildScrollView(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -290,6 +381,23 @@ class _MapperPageState extends State<MapperPage> {
                               BoxShadow(color: Colors.black26, blurRadius: 3),
                             ],
                           ),
+                        ),
+                      ),
+                    // Spot being measured
+                    if (measuring != null)
+                      Positioned(
+                        left: measuring.position.dx * size.width - 13,
+                        top: measuring.position.dy * size.height - 13,
+                        child: Container(
+                          width: 26,
+                          height: 26,
+                          padding: const EdgeInsets.all(3),
+                          decoration: const BoxDecoration(
+                            color: Colors.white,
+                            shape: BoxShape.circle,
+                            boxShadow: [BoxShadow(color: Colors.black26, blurRadius: 3)],
+                          ),
+                          child: const CircularProgressIndicator(strokeWidth: 3),
                         ),
                       ),
                     if (_probe != null)

@@ -7,6 +7,7 @@ import 'track_mapper_page.dart';
 void main() {
   runApp(
     MaterialApp(
+      title: 'SignalScout',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
@@ -33,22 +34,46 @@ class AppShell extends StatefulWidget {
   State<AppShell> createState() => _AppShellState();
 }
 
-class _AppShellState extends State<AppShell> {
+class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   int _currentIndex = 0;
+  bool _foreground = true;
 
-  final List<Widget> _pages = const [
-    WifiPage(),
-    SpeedTestPage(),
-    MapperPage(),
-    TrackMapperPage(),
-  ];
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  // `inactive` still counts as visible: it is also the state while a
+  // permission dialog sits over the app
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final visible =
+        state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
+    if (visible != _foreground) setState(() => _foreground = visible);
+  }
+
+  bool _isActive(int index) => _foreground && _currentIndex == index;
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      // IndexedStack keeps every tab's state; only the visible tab runs its
+      // timers and sensors
       body: IndexedStack(
         index: _currentIndex,
-        children: _pages,
+        children: [
+          WifiPage(active: _isActive(0)),
+          SpeedTestPage(active: _isActive(1)),
+          MapperPage(active: _isActive(2)),
+          TrackMapperPage(active: _isActive(3)),
+        ],
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,

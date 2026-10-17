@@ -43,6 +43,24 @@ void main() {
       expect(s.floorAreaM2, 200);
       expect(s.bandAreaM2(0), 200);
     });
+
+    test('network is the most common SSID; APs are distinct BSSIDs', () {
+      final s = summarizeSignal(const [
+        SignalPoint(0.1, 0.1, -50, ssid: 'PSU WiFi', bssid: 'aa:aa:aa:00:00:01'),
+        SignalPoint(0.2, 0.2, -55, ssid: 'PSU WiFi', bssid: 'aa:aa:aa:00:00:02'),
+        SignalPoint(0.3, 0.3, -60, ssid: 'PSU WiFi', bssid: 'aa:aa:aa:00:00:02'),
+        SignalPoint(0.4, 0.4, -65, ssid: 'Guest', bssid: 'bb:bb:bb:00:00:01'),
+        SignalPoint(0.5, 0.5, -70), // no AP details
+      ], 1)!;
+      expect(s.network, 'PSU WiFi');
+      expect(s.apCount, 3);
+    });
+
+    test('points without AP details give no network', () {
+      final s = summarizeSignal(const [SignalPoint(0.5, 0.5, -40)], 1)!;
+      expect(s.network, isNull);
+      expect(s.apCount, 0);
+    });
   });
 
   test('quality bands keep the Mapper thresholds', () {
@@ -64,22 +82,49 @@ void main() {
   group('signalCsv', () {
     final t = DateTime(2026, 9, 28, 14, 5, 9);
 
-    test('metres when scale is set', () {
-      final csv = signalCsv([SignalPoint(0.25, 0.5, -61.4, t)], 0.5, widthMeters: 20);
+    test('metres when scale is set, with the AP details', () {
+      final csv = signalCsv([
+        SignalPoint(
+          0.25,
+          0.5,
+          -61.5,
+          time: t,
+          ssid: 'PSU WiFi (802.1x)',
+          bssid: '94:64:24:c8:6a:20',
+          frequencyMhz: 5180,
+          linkMbps: 866,
+          readings: 6,
+          rssiMin: -64,
+          rssiMax: -60,
+        ),
+      ], 0.5, widthMeters: 20);
       expect(csv.split('\n'), [
-        'no,x_m,y_m,rssi_dbm,quality,time',
-        '1,5.00,5.00,-61,Good,2026-09-28 14:05:09',
+        'no,x_m,y_m,rssi_dbm,rssi_min,rssi_max,readings,quality,'
+            'ssid,bssid,band_ghz,channel,link_mbps,time',
+        '1,5.00,5.00,-61.5,-64,-60,6,Good,'
+            'PSU WiFi (802.1x),94:64:24:c8:6a:20,5,36,866,2026-09-28 14:05:09',
         '',
       ]);
     });
 
-    test('grid cells without scale', () {
+    test('grid cells without scale; unknown values stay empty', () {
       final csv = signalCsv(const [SignalPoint(0.15, 0.25, -80)], 1);
       expect(csv.split('\n'), [
-        'no,cell,x_pct,y_pct,rssi_dbm,quality,time',
-        '1,B3,15.0,25.0,-80,Dead zone,',
+        'no,cell,x_pct,y_pct,rssi_dbm,rssi_min,rssi_max,readings,quality,'
+            'ssid,bssid,band_ghz,channel,link_mbps,time',
+        '1,B3,15.0,25.0,-80,,,1,Dead zone,,,,,,',
         '',
       ]);
+    });
+
+    test('SSIDs with commas or quotes are quoted', () {
+      final csv = signalCsv(const [
+        SignalPoint(0.5, 0.5, -50, ssid: 'Cafe, 2nd floor'),
+        SignalPoint(0.5, 0.5, -50, ssid: 'My "home"'),
+      ], 1);
+      final rows = csv.split('\n');
+      expect(rows[1], contains(',"Cafe, 2nd floor",'));
+      expect(rows[2], contains(',"My ""home""",'));
     });
   });
 

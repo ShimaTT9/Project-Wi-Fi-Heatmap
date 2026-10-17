@@ -2,10 +2,10 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
-import 'package:network_info_plus/network_info_plus.dart';
 import 'package:share_plus/share_plus.dart';
 import 'heatmap.dart';
 import 'map_report.dart';
+import 'wifi_link.dart';
 
 // Bottom sheet with the signal summary and PNG / CSV export. Works on a
 // snapshot, so a walk still running in the Tracker doesn't change it.
@@ -66,7 +66,11 @@ class _SummarySheetState extends State<_SummarySheet> {
   late final SignalSummary _summary =
       summarizeSignal(widget.points, widget.aspect, widthMeters: widget.widthMeters)!;
   final DateTime _createdAt = DateTime.now();
-  late final Future<String?> _networkFuture = _wifiName();
+  // The network the points were measured on; for points without that detail,
+  // the network the phone is on now
+  late final Future<String?> _networkFuture = _summary.network != null
+      ? Future.value(_summary.network)
+      : LinkSampler().read().then((link) => link?.ssid);
   String? _network;
   Uint8List? _png;
   bool _busy = false;
@@ -79,16 +83,6 @@ class _SummarySheetState extends State<_SummarySheet> {
     _networkFuture.then((name) {
       if (mounted && name != null) setState(() => _network = name);
     });
-  }
-
-  static Future<String?> _wifiName() async {
-    try {
-      final ssid = (await NetworkInfo().getWifiName())?.replaceAll('"', '');
-      if (ssid == null || ssid.isEmpty || ssid == '<unknown ssid>') return null;
-      return ssid;
-    } catch (_) {
-      return null;
-    }
   }
 
   String get _fileName =>
@@ -177,6 +171,7 @@ class _SummarySheetState extends State<_SummarySheet> {
               [
                 widget.title,
                 ?_network,
+                if (s.apCount > 0) '${s.apCount} AP${s.apCount != 1 ? 's' : ''}',
                 '${s.count} point${s.count != 1 ? 's' : ''}',
               ].join(' · '),
               style: TextStyle(fontSize: 13, color: grey),

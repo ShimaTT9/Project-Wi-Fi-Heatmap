@@ -1,34 +1,35 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:network_info_plus/network_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:flutter_internet_signal/flutter_internet_signal.dart';
 import 'package:wifi_scan/wifi_scan.dart';
 import 'mcs.dart';
+import 'wifi_link.dart';
 
-// Platform channel to read WifiInfo fields that no Flutter package exposes.
-// Requires the native handler registered in MainActivity.kt.
-// Returns null gracefully on any API-level or permission failure.
+// Per-AP details that wifi_scan does not expose (getScanDetails in MainActivity.kt)
+typedef _ScanDetail = ({int? util, int? standard, int? width});
+
+// Platform channel for ScanResult fields that no Flutter package exposes.
+// Returns empty / null gracefully on any API-level or permission failure.
 class _NativeWifi {
   static const _ch = MethodChannel('com.example.my_first_app/wifi');
 
-  // WifiInfo.getFrequency() — API 21+, works on Android 10
-  static Future<int?> frequency() =>
-      _ch.invokeMethod<int>('getFrequency').catchError((_) => null);
-
-  // WifiInfo.getWifiStandard() — API 30+ (Android 11+), returns 4/5/6/7
-  // Returns -1 on Android 10 and below (handled gracefully as unkown)
-  static Future<int?> wifiStandard() =>
-      _ch.invokeMethod<int>('getWifiStandard').catchError((_) => null);
-
-  // BSS Load IE channel utilization — API 30+ (Android 11+)
-  // Returns Map<BSSID, utilization%>; empty map on older Android or if AP omits BSS Load IE
-  static Future<Map<String, int>> channelUtilization() async {
+  // BSS Load channel utilization (%), raw Wi-Fi standard and channel width
+  // code of every scanned AP, keyed by lower-case BSSID. Android 11+; empty before.
+  static Future<Map<String, _ScanDetail>> scanDetails() async {
     try {
-      final raw = await _ch.invokeMethod<Map>('getChannelUtilization');
+      final raw = await _ch.invokeMapMethod<String, Object?>('getScanDetails');
       if (raw == null) return {};
-      return raw.map((k, v) => MapEntry(k.toString(), (v as num).toInt()));
+      int? atLeast(Object? v, int min) => v is int && v >= min ? v : null;
+      return {
+        for (final e in raw.entries)
+          if (e.value case final Map d)
+            e.key: (
+              util: atLeast(d['util'], 0),
+              standard: atLeast(d['standard'], 1), // 0 = unknown
+              width: atLeast(d['width'], 0), // 0 = 20 MHz
+            ),
+      };
     } catch (_) {
       return {};
     }
@@ -49,203 +50,274 @@ class _NativeWifi {
 }
 
 class WifiPage extends StatefulWidget {
-  const WifiPage({super.key});
+  // False while another tab is shown or the app is in the background
+  final bool active;
+  const WifiPage({super.key, this.active = true});
 
   @override
   State<WifiPage> createState() => _WifiPageState();
 }
 
 class _WifiPageState extends State<WifiPage> {
-  String _ssid = '-';
-  String _bssid = '';
+  LinkSample? _link; // the connected link, refreshed every 5 s
+  bool _linkRead = false;
+  int? _sdkInt;
+
+  // The connected AP as found in the scan results (matched by BSSID)
+  String? _apBssid;
   String _connectedSecurity = '';
-  int? _rssi;
-  int? _linkSpeedMbps;
-  WiFiChannelWidth? _connectedChannelWidth;
-  WiFiStandards _connectedStandard = WiFiStandards.unkown;
-  int? _connectedFrequency;
-  int? _negotiatedStandardCode; // WifiInfo.getWifiStandard(): the PHY actually in use
+  int? _apStandardCode;
+  int? _apWidthCode;
+
   McsEstimate? _mcs;
   List<WiFiAccessPoint> _nearbyNetworks = [];
-  Map<String, int> _channelUtilizationMap = {};
+  Map<String, _ScanDetail> _scanDetails = {};
   int? _connectedUtilPct;
+  DateTime? _resultsAt; // when fresh scan results last arrived
+  DateTime? _lastScanRequest;
+  int _scanRequestId = 0;
   bool _isScanning = false;
   String? _scanError;
+  bool _permissionGranted = false;
 
-  final NetworkInfo _networkInfo = NetworkInfo();
-  final FlutterInternetSignal _internetSignal = FlutterInternetSignal();
-  Timer? _refreshTimer;
+  final LinkSampler _sampler = LinkSampler();
+  Timer? _linkTimer;
+  Timer? _scanTimer;
+  StreamSubscription<List<WiFiAccessPoint>>? _scanSub;
+
+  // Android lets a foreground app start only 4 scans in 2 minutes
+  static const _scanInterval = Duration(seconds: 30);
 
   @override
   void initState() {
     super.initState();
-    _requestAndStart();
+    androidSdkInt().then((sdk) {
+      if (mounted) setState(() => _sdkInt = sdk);
+    });
+    _requestPermission();
+  }
+
+  @override
+  void didUpdateWidget(WifiPage old) {
+    super.didUpdateWidget(old);
+    if (widget.active == old.active) return;
+    widget.active ? _start() : _stop();
   }
 
   @override
   void dispose() {
-    _refreshTimer?.cancel();
+    _stop();
     super.dispose();
   }
 
-  Future<void> _requestAndStart() async {
+  Future<void> _requestPermission() async {
     final status = await Permission.location.request();
-    if (status.isGranted) {
-      await _refresh();
-      _refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) => _refresh());
-    } else {
-      if (mounted) setState(() => _scanError = 'permission_denied');
+    if (!mounted) return;
+    _permissionGranted = status.isGranted;
+    if (!_permissionGranted) {
+      setState(() => _scanError = 'permission_denied');
+      return;
     }
+    if (_scanError == 'permission_denied') setState(() => _scanError = null);
+    if (widget.active) _start();
   }
 
-  Future<void> _refresh() async {
+  // While the tab is visible: the connected link every 5 s, a scan request
+  // every 30 s, and the list updates whenever Android delivers scan results.
+  void _start() {
+    if (!_permissionGranted) return;
+    _stop();
+    _scanSub = WiFiScan.instance.onScannedResultsAvailable.listen(
+      _onScanResults,
+      onError: (Object e) => debugPrint('scan results error: $e'),
+    );
+    _refreshLink();
+    _loadCachedResults();
+    _requestScan();
+    _linkTimer = Timer.periodic(const Duration(seconds: 5), (_) => _refreshLink());
+    _scanTimer = Timer.periodic(_scanInterval, (_) => _requestScan());
+  }
+
+  void _stop() {
+    _linkTimer?.cancel();
+    _scanTimer?.cancel();
+    _scanSub?.cancel();
+    _linkTimer = null;
+    _scanTimer = null;
+    _scanSub = null;
+  }
+
+  Future<void> _refreshLink() async {
+    final link = await _sampler.read();
+    if (!mounted) return;
+    setState(() {
+      _link = link;
+      _linkRead = true;
+    });
+    _updateConnectedAp();
+  }
+
+  Future<void> _pullToRefresh() async {
+    await _refreshLink();
+    await _requestScan(force: true);
+  }
+
+  // Asks Android for a new scan; the results arrive on onScannedResultsAvailable.
+  // Requests over the throttle limit are refused and the list keeps the last results.
+  Future<void> _requestScan({bool force = false}) async {
+    final last = _lastScanRequest;
+    if (!force && last != null && DateTime.now().difference(last) < _scanInterval) return;
+    _lastScanRequest = DateTime.now();
     try {
-      final ssid = await _networkInfo.getWifiName();
-      final bssid = await _networkInfo.getWifiBSSID();
-      final wifiInfo = await _internetSignal.getWifiSignalInfo();
-
-      // Get frequency (API 21+) and standard (API 30+) from native WifiInfo
-      final freqCode = await _NativeWifi.frequency();
-      final standardCode = await _NativeWifi.wifiStandard();
-
+      final can = await WiFiScan.instance.canStartScan(askPermissions: false);
       if (!mounted) return;
-      setState(() {
-        _ssid = ssid ?? 'Not connected';
-        _bssid = bssid ?? '';
-        _connectedSecurity = '';
-        _rssi = wifiInfo?.dbm;
-        _linkSpeedMbps = wifiInfo?.mbps;
-        if (freqCode != null && freqCode > 0) _connectedFrequency = freqCode;
-        if (standardCode != null && standardCode >= 0) {
-          _connectedStandard = _decodeStandard(standardCode);
-          _negotiatedStandardCode = standardCode;
-        }
-      });
-    } catch (e) {
-      debugPrint('refresh error: $e');
-    }
-    await _scanNearby();
+      final error = switch (can) {
+        CanStartScan.yes => null,
+        CanStartScan.noLocationServiceDisabled => 'location_off',
+        CanStartScan.noLocationPermissionDenied ||
+        CanStartScan.noLocationPermissionRequired ||
+        CanStartScan.noLocationPermissionUpgradeAccuracy =>
+          'permission_denied',
+        CanStartScan.notSupported => 'not_supported',
+        _ => 'failed',
+      };
+      setState(() => _scanError = error);
+      if (error != null) return;
 
-    // BSSID-match fallback: fills channel width / standard if native call failed
-    _matchConnectedAp();
-
-    // Estimate MCS once we have link speed + channel width
-    if (mounted) setState(() => _mcs = _estimateMcs());
-  }
-
-  Future<void> _scanNearby() async {
-    if (_isScanning) return;
-    if (mounted) setState(() { _isScanning = true; _scanError = null; });
-    try {
-      final can = await WiFiScan.instance.canStartScan(askPermissions: true);
-      switch (can) {
-        case CanStartScan.yes:
-          await WiFiScan.instance.startScan();
-        case CanStartScan.noLocationServiceDisabled:
-          if (mounted) setState(() => _scanError = 'location_off');
-          return;
-        case CanStartScan.noLocationPermissionDenied:
-        case CanStartScan.noLocationPermissionRequired:
-        case CanStartScan.noLocationPermissionUpgradeAccuracy:
-          if (mounted) setState(() => _scanError = 'permission_denied');
-          return;
-        case CanStartScan.notSupported:
-          if (mounted) setState(() => _scanError = 'not_supported');
-          return;
-        default:
-          if (mounted) setState(() => _scanError = 'failed');
-          return;
-      }
-      final canGet = await WiFiScan.instance.canGetScannedResults(askPermissions: false);
-      if (canGet == CanGetScannedResults.yes) {
-        final networks = await WiFiScan.instance.getScannedResults();
-        final utilMap = await _NativeWifi.channelUtilization();
-        final connUtil = await _NativeWifi.connectedChannelUtilization();
-        if (!mounted) return;
-        setState(() {
-          _nearbyNetworks = networks..sort((a, b) => b.level.compareTo(a.level));
-          _channelUtilizationMap = utilMap;
-          _connectedUtilPct = connUtil;
+      final started = await WiFiScan.instance.startScan();
+      if (!mounted) return;
+      final id = ++_scanRequestId;
+      setState(() => _isScanning = started);
+      // Stop the spinner if Android never delivers the results
+      if (started) {
+        Future.delayed(const Duration(seconds: 10), () {
+          if (mounted && _isScanning && _scanRequestId == id) {
+            setState(() => _isScanning = false);
+          }
         });
       }
     } catch (e) {
       debugPrint('scan error: $e');
-      if (mounted) setState(() => _scanError = 'failed');
-    } finally {
-      if (mounted) setState(() => _isScanning = false);
-    }
-  }
-
-  // Fallback: find connected AP in scan results by BSSID to get channel width + standard
-  void _matchConnectedAp() {
-    if (_bssid.isEmpty || _bssid == '02:00:00:00:00:00') return;
-    final target = _bssid.toLowerCase();
-    for (final ap in _nearbyNetworks) {
-      if (ap.bssid.toLowerCase() == target) {
-        if (!mounted) return;
+      if (mounted) {
         setState(() {
-          _connectedSecurity = _security(ap.capabilities);
-          _connectedChannelWidth ??= ap.channelWidth;
-          _connectedFrequency ??= ap.frequency;
-          // Always use scan result standard so connected card matches nearby list
-          // (WifiInfo.getWifiStandard = negotiated device standard; ScanResult = AP capability)
-          _connectedStandard = ap.standard;
+          _scanError = 'failed';
+          _isScanning = false;
         });
-        return;
       }
     }
   }
 
-  // Decode native WifiInfo.getWifiStandard() int → WiFiStandards enum
-  WiFiStandards _decodeStandard(int code) {
-    switch (code) {
-      case 1: return WiFiStandards.legacy;
-      case 4: return WiFiStandards.n;
-      case 5: return WiFiStandards.ac;
-      case 6: return WiFiStandards.ax;
-      case 7: return WiFiStandards.ad;
-      default: return WiFiStandards.unkown;
+  // Shows whatever Android already has, so the list is not empty on start
+  Future<void> _loadCachedResults() async {
+    try {
+      final can = await WiFiScan.instance.canGetScannedResults(askPermissions: false);
+      if (can != CanGetScannedResults.yes) return;
+      await _onScanResults(await WiFiScan.instance.getScannedResults(), fresh: false);
+    } catch (e) {
+      debugPrint('cached results error: $e');
     }
   }
+
+  Future<void> _onScanResults(List<WiFiAccessPoint> results, {bool fresh = true}) async {
+    final details = await _NativeWifi.scanDetails();
+    final connectedUtil = await _NativeWifi.connectedChannelUtilization();
+    if (!mounted) return;
+    setState(() {
+      _nearbyNetworks = List.of(results)..sort((a, b) => b.level.compareTo(a.level));
+      _scanDetails = details;
+      _connectedUtilPct = connectedUtil;
+      if (fresh) {
+        _resultsAt = DateTime.now();
+        _isScanning = false;
+      }
+    });
+    _updateConnectedAp();
+  }
+
+  // The connected AP's security, standard and channel width come from its
+  // scan result. They are kept while the AP is briefly missing from the list.
+  void _updateConnectedAp() {
+    final bssid = _link?.bssid;
+    WiFiAccessPoint? ap;
+    if (bssid != null) {
+      for (final a in _nearbyNetworks) {
+        if (a.bssid.toLowerCase() == bssid) {
+          ap = a;
+          break;
+        }
+      }
+    }
+    setState(() {
+      if (ap != null) {
+        _apBssid = bssid;
+        _connectedSecurity = _security(ap.capabilities);
+        _apStandardCode = _standardCodeOf(ap);
+        _apWidthCode = _widthCodeOf(ap);
+      } else if (bssid != _apBssid) {
+        _apBssid = null;
+        _connectedSecurity = '';
+        _apStandardCode = null;
+        _apWidthCode = null;
+      }
+      _mcs = _estimateMcs();
+    });
+  }
+
+  // Raw codes from getScanDetails when available: wifi_scan has no Wi-Fi 7
+  // or 320 MHz
+  int? _standardCodeOf(WiFiAccessPoint ap) =>
+      _scanDetails[ap.bssid.toLowerCase()]?.standard ??
+      switch (ap.standard) {
+        WiFiStandards.legacy => 1,
+        WiFiStandards.n => 4,
+        WiFiStandards.ac => 5,
+        WiFiStandards.ax => 6,
+        WiFiStandards.ad => 7,
+        WiFiStandards.unkown => null,
+      };
+
+  int? _widthCodeOf(WiFiAccessPoint ap) =>
+      _scanDetails[ap.bssid.toLowerCase()]?.width ??
+      switch (ap.channelWidth) {
+        WiFiChannelWidth.mhz20 => 0,
+        WiFiChannelWidth.mhz40 => 1,
+        WiFiChannelWidth.mhz80 => 2,
+        WiFiChannelWidth.mhz160 => 3,
+        WiFiChannelWidth.mhz80Plus80 => 4,
+        _ => null,
+      };
 
   // Work out MCS / streams / guard interval from the link speed with the
   // 802.11 rate formula (see mcs.dart).
   McsEstimate? _estimateMcs() {
-    final mbps = _linkSpeedMbps;
+    final link = _link;
+    final mbps = link?.linkMbps;
     // Legacy 802.11a/b/g links have no MCS
-    if (mbps == null || _negotiatedStandardCode == 1) return null;
+    if (link == null || mbps == null || link.standardCode == 1) return null;
     return estimateMcs(
       mbps,
-      negotiated: switch (_negotiatedStandardCode) {
+      negotiated: _phy(link.standardCode),
+      apPhy: _phy(_apStandardCode),
+      apWidthMhz: channelWidthMhz(_apWidthCode),
+      frequencyMhz: link.frequencyMhz,
+    );
+  }
+
+  Phy? _phy(int? standardCode) => switch (standardCode) {
         4 => Phy.ht,
         5 => Phy.vht,
         6 => Phy.he,
         8 => Phy.eht,
         _ => null,
-      },
-      apPhy: switch (_connectedStandard) {
-        WiFiStandards.n => Phy.ht,
-        WiFiStandards.ac => Phy.vht,
-        WiFiStandards.ax => Phy.he,
-        _ => null,
-      },
-      apWidthMhz: switch (_connectedChannelWidth) {
-        WiFiChannelWidth.mhz20 => 20,
-        WiFiChannelWidth.mhz40 => 40,
-        WiFiChannelWidth.mhz80 => 80,
-        WiFiChannelWidth.mhz160 || WiFiChannelWidth.mhz80Plus80 => 160,
-        _ => null,
-      },
-      frequencyMhz: _connectedFrequency,
-    );
-  }
+      };
 
   String _streamsLabel(int n) => '$n stream${n > 1 ? 's' : ''}';
 
   String? _mcsDetails() {
     final mcs = _mcs;
+    final mbps = _link?.linkMbps;
     final lines = [
-      if (_linkSpeedMbps != null) 'Link speed:  $_linkSpeedMbps Mbps',
+      if (mbps != null) 'Link speed:  $mbps Mbps',
       if (mcs != null) '${phyLabel(mcs.best.phy)} · ${mcs.best.widthMhz} MHz · ${mcs.best.giUs} µs GI',
       if (mcs?.alternative case final alt?) 'or MCS ${alt.mcs} × ${_streamsLabel(alt.streams)}',
     ];
@@ -278,7 +350,7 @@ class _WifiPageState extends State<WifiPage> {
     return Icons.network_wifi_1_bar;
   }
 
-  String _linkQualityMessage(int? rssi, int? mbps) {
+  String _linkQualityMessage(int? rssi) {
     if (rssi == null) return 'No signal data available.';
     if (rssi >= -50) return 'Excellent link quality — strong signal and high transmission rate.';
     if (rssi >= -60) return 'Good link quality — reliable connection.';
@@ -288,18 +360,7 @@ class _WifiPageState extends State<WifiPage> {
 
   bool _isGoodQuality(int? rssi) => rssi != null && rssi >= -60;
 
-  String _channel(int freq) {
-    if (freq >= 2412 && freq <= 2484) return 'CH ${(freq - 2407) ~/ 5}';
-    if (freq >= 5170 && freq <= 5825) return 'CH ${(freq - 5000) ~/ 5}';
-    if (freq >= 5955) return 'CH ${(freq - 5955) ~/ 5 + 1}';
-    return 'CH ?';
-  }
-
-  String _band(int freq) {
-    if (freq < 3000) return '2.4 GHz';
-    if (freq < 6000) return '5 GHz';
-    return '6 GHz';
-  }
+  String _channelText(int frequencyMhz) => 'CH ${wifiChannel(frequencyMhz) ?? '?'}';
 
   String _security(String cap) {
     if (cap.contains('WPA3')) return 'WPA3';
@@ -307,28 +368,6 @@ class _WifiPageState extends State<WifiPage> {
     if (cap.contains('WPA')) return 'WPA';
     if (cap.contains('WEP')) return 'WEP';
     return 'Open';
-  }
-
-  String _channelWidthLabel(WiFiChannelWidth? w) {
-    switch (w) {
-      case WiFiChannelWidth.mhz20: return '20 MHz';
-      case WiFiChannelWidth.mhz40: return '40 MHz';
-      case WiFiChannelWidth.mhz80: return '80 MHz';
-      case WiFiChannelWidth.mhz160: return '160 MHz';
-      case WiFiChannelWidth.mhz80Plus80: return '80+80 MHz';
-      default: return '-';
-    }
-  }
-
-  String _standardLabel(WiFiStandards s) {
-    switch (s) {
-      case WiFiStandards.legacy: return 'Wi-Fi 3';
-      case WiFiStandards.n: return 'Wi-Fi 4';
-      case WiFiStandards.ac: return 'Wi-Fi 5';
-      case WiFiStandards.ax: return 'Wi-Fi 6';
-      case WiFiStandards.ad: return 'Wi-Fi AD';
-      default: return '-';
-    }
   }
 
   String _utilizationLabel(int pct) {
@@ -345,12 +384,25 @@ class _WifiPageState extends State<WifiPage> {
     return Colors.red;
   }
 
-  String _apUtil(String bssid) {
-    final lower = bssid.toLowerCase();
-    for (final e in _channelUtilizationMap.entries) {
-      if (e.key.toLowerCase() == lower) return ' • ${e.value}% util.';
-    }
-    return '';
+  // Why the connected AP has no utilization value
+  String _noUtilizationReason() {
+    if (_link == null) return 'Not connected';
+    final sdk = _sdkInt;
+    if (sdk != null && sdk < 30) return 'Needs Android 11+';
+    return 'AP does not broadcast BSS Load IE';
+  }
+
+  String _apUtil(WiFiAccessPoint ap) {
+    final util = _scanDetails[ap.bssid.toLowerCase()]?.util;
+    return util == null ? '' : ' • $util% util.';
+  }
+
+  String _resultsAge() {
+    final at = _resultsAt;
+    if (at == null) return '';
+    final s = DateTime.now().difference(at).inSeconds;
+    if (s < 5) return ' · just now';
+    return s < 60 ? ' · ${s}s ago' : ' · ${s ~/ 60} min ago';
   }
 
   // Banner shown when scanning cannot proceed
@@ -367,7 +419,7 @@ class _WifiPageState extends State<WifiPage> {
       case 'permission_denied':
         message = 'Location permission is required to scan nearby networks.';
         actionLabel = 'Grant Permission';
-        action = () => Permission.location.request().then((_) => _refresh());
+        action = _requestPermission;
       case 'not_supported':
         message = 'Wi-Fi scanning is not supported on this device.';
         actionLabel = '';
@@ -375,7 +427,7 @@ class _WifiPageState extends State<WifiPage> {
       default:
         message = 'Scan failed. Pull down to retry.';
         actionLabel = 'Retry';
-        action = _refresh;
+        action = _pullToRefresh;
     }
 
     return Container(
@@ -409,6 +461,15 @@ class _WifiPageState extends State<WifiPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final purple = theme.colorScheme.primary;
+    final link = _link;
+    final rssi = link?.rssi;
+    final ssid = !_linkRead
+        ? '-'
+        : link == null
+            ? 'Not connected'
+            : link.ssid ?? 'Unknown SSID';
+    final frequency = link?.frequencyMhz;
+    final standard = wifiStandardLabel(_apStandardCode ?? link?.standardCode);
 
     return Scaffold(
       appBar: AppBar(
@@ -416,7 +477,7 @@ class _WifiPageState extends State<WifiPage> {
         centerTitle: true,
       ),
       body: RefreshIndicator(
-        onRefresh: _refresh,
+        onRefresh: _pullToRefresh,
         child: SingleChildScrollView(
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.all(16),
@@ -437,22 +498,20 @@ class _WifiPageState extends State<WifiPage> {
                     children: [
                       Row(
                         children: [
-                          Icon(_signalIcon(_rssi), color: purple, size: 22),
+                          Icon(_signalIcon(rssi), color: purple, size: 22),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  _ssid,
+                                  ssid,
                                   style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                                 ),
                                 Row(
                                   children: [
                                     Text(
-                                      _bssid.isNotEmpty && _bssid != '02:00:00:00:00:00'
-                                          ? _bssid
-                                          : 'BSSID unavailable',
+                                      link?.bssid ?? 'BSSID unavailable',
                                       style: TextStyle(
                                         fontSize: 12,
                                         color: Colors.grey.shade500,
@@ -493,9 +552,9 @@ class _WifiPageState extends State<WifiPage> {
                           Expanded(
                             child: _buildStatCard(
                               label: 'RSSI',
-                              value: _rssi != null ? '$_rssi dBm' : '-',
-                              sub: _signalLabel(_rssi),
-                              subColor: _signalColor(_rssi),
+                              value: rssi != null ? '$rssi dBm' : '-',
+                              sub: _signalLabel(rssi),
+                              subColor: _signalColor(rssi),
                               bgColor: const Color(0xFFEEF0FF),
                               textColor: purple,
                             ),
@@ -527,10 +586,10 @@ class _WifiPageState extends State<WifiPage> {
                           Expanded(
                             child: _buildStatCard(
                               label: 'Channel Width',
-                              value: _channelWidthLabel(_connectedChannelWidth),
+                              value: channelWidthLabel(_apWidthCode) ?? '-',
                               sub: [
-                                if (_connectedFrequency != null) _channel(_connectedFrequency!),
-                                if (_connectedStandard != WiFiStandards.unkown) _standardLabel(_connectedStandard),
+                                if (frequency != null) _channelText(frequency),
+                                ?standard,
                               ].join(' • '),
                               subColor: Colors.teal,
                               bgColor: const Color(0xFFE0F2F1),
@@ -546,7 +605,7 @@ class _WifiPageState extends State<WifiPage> {
                                 value: util != null ? '$util%' : 'N/A',
                                 sub: util != null
                                     ? _utilizationLabel(util)
-                                    : 'AP does not broadcast BSS Load IE',
+                                    : _noUtilizationReason(),
                                 subColor: util != null
                                     ? _utilizationColor(util)
                                     : Colors.grey.shade500,
@@ -561,26 +620,26 @@ class _WifiPageState extends State<WifiPage> {
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                         decoration: BoxDecoration(
-                          color: _isGoodQuality(_rssi) ? Colors.green.shade50 : Colors.orange.shade50,
+                          color: _isGoodQuality(rssi) ? Colors.green.shade50 : Colors.orange.shade50,
                           borderRadius: BorderRadius.circular(10),
                           border: Border.all(
-                            color: _isGoodQuality(_rssi) ? Colors.green.shade200 : Colors.orange.shade200,
+                            color: _isGoodQuality(rssi) ? Colors.green.shade200 : Colors.orange.shade200,
                           ),
                         ),
                         child: Row(
                           children: [
                             Icon(
-                              _isGoodQuality(_rssi) ? Icons.check_circle : Icons.warning_amber_rounded,
-                              color: _isGoodQuality(_rssi) ? Colors.green : Colors.orange,
+                              _isGoodQuality(rssi) ? Icons.check_circle : Icons.warning_amber_rounded,
+                              color: _isGoodQuality(rssi) ? Colors.green : Colors.orange,
                               size: 18,
                             ),
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
-                                _linkQualityMessage(_rssi, _linkSpeedMbps),
+                                _linkQualityMessage(rssi),
                                 style: TextStyle(
                                   fontSize: 13,
-                                  color: _isGoodQuality(_rssi) ? Colors.green.shade800 : Colors.orange.shade800,
+                                  color: _isGoodQuality(rssi) ? Colors.green.shade800 : Colors.orange.shade800,
                                 ),
                               ),
                             ),
@@ -605,7 +664,10 @@ class _WifiPageState extends State<WifiPage> {
                   if (_isScanning)
                     const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                   else
-                    Text('${_nearbyNetworks.length} found', style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                    Text(
+                      '${_nearbyNetworks.length} found${_resultsAge()}',
+                      style: const TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
                 ],
               ),
               const SizedBox(height: 8),
@@ -637,11 +699,12 @@ class _WifiPageState extends State<WifiPage> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '${_channel(ap.frequency)} • ${_band(ap.frequency)} • ${_security(ap.capabilities)}',
+                                  '${_channelText(ap.frequency)} • ${wifiBand(ap.frequency) ?? '?'} • ${_security(ap.capabilities)}',
                                   style: const TextStyle(fontSize: 12),
                                 ),
                                 Text(
-                                  '${_standardLabel(ap.standard)} • ${_channelWidthLabel(ap.channelWidth)}${_apUtil(ap.bssid)}',
+                                  '${wifiStandardLabel(_standardCodeOf(ap)) ?? '-'} • '
+                                  '${channelWidthLabel(_widthCodeOf(ap)) ?? '-'}${_apUtil(ap)}',
                                   style: TextStyle(fontSize: 11, color: Colors.grey.shade500),
                                 ),
                                 Text(

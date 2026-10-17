@@ -3,11 +3,14 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'stats.dart';
 
 enum _Phase { idle, ping, download, upload, done, error }
 
 class SpeedTestPage extends StatefulWidget {
-  const SpeedTestPage({super.key});
+  // False while another tab is shown or the app is in the background
+  final bool active;
+  const SpeedTestPage({super.key, this.active = true});
 
   @override
   State<SpeedTestPage> createState() => _SpeedTestPageState();
@@ -16,11 +19,10 @@ class SpeedTestPage extends StatefulWidget {
 class _SpeedTestPageState extends State<SpeedTestPage> {
   double _downloadMbps = 0;
   double _uploadMbps = 0;
-  int? _pingMs;
-  int? _jitterMs;
+  PingStats? _ping; // ping phase of the last test; kept apart from the live ping
+  bool _pingFailed = false;
+  int? _livePingMs;
 
-  int? _pingMin;
-  int? _pingMax;
   double? _downloadMin;
   double? _downloadMax;
   double? _uploadMin;
@@ -38,6 +40,28 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
   @override
   void initState() {
     super.initState();
+    if (widget.active) _startLivePing();
+  }
+
+  @override
+  void didUpdateWidget(SpeedTestPage old) {
+    super.didUpdateWidget(old);
+    if (widget.active == old.active) return;
+    widget.active ? _startLivePing() : _stopLivePing();
+  }
+
+  @override
+  void dispose() {
+    _stopLivePing();
+    _pingClient.close(force: true);
+    super.dispose();
+  }
+
+  // ── Live ping ────────────────────────────────────────────────────────────
+  // Only while this tab is visible
+
+  void _startLivePing() {
+    _pingTimer?.cancel();
     _measureLivePing();
     _pingTimer = Timer.periodic(
       const Duration(milliseconds: 1500),
@@ -45,14 +69,10 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     );
   }
 
-  @override
-  void dispose() {
+  void _stopLivePing() {
     _pingTimer?.cancel();
-    _pingClient.close(force: true);
-    super.dispose();
+    _pingTimer = null;
   }
-
-  // ── Live ping ────────────────────────────────────────────────────────────
 
   Future<void> _measureLivePing() async {
     if (_isTesting || _isPinging) return;
@@ -65,16 +85,9 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       final res = await req.close();
       await res.drain<void>();
       sw.stop();
-      final ms = sw.elapsedMilliseconds;
-      if (mounted) {
-        setState(() {
-          _pingMs = ms;
-          if (_pingMin == null || ms < _pingMin!) _pingMin = ms;
-          if (_pingMax == null || ms > _pingMax!) _pingMax = ms;
-        });
-      }
+      if (mounted) setState(() => _livePingMs = sw.elapsedMilliseconds);
     } catch (_) {
-      if (mounted) setState(() => _pingMs = null);
+      if (mounted) setState(() => _livePingMs = null);
     } finally {
       if (mounted) setState(() => _isPinging = false);
     }
@@ -82,10 +95,11 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
 
   // ── Speed test phases ────────────────────────────────────────────────────
 
-  // 16 samples (skip first for TCP+TLS warmup), reports median + jitter
-  Future<({int? median, int? jitter})> _runPing() async {
+  // 17 requests; the first includes the TCP + TLS set-up and is dropped.
+  // Median and jitter of the other 16 (see stats.dart); null if none got through.
+  Future<PingStats?> _runPing() async {
     final client = HttpClient();
-    final latencies = <int>[];
+    final latencies = <double>[];
     try {
       for (int i = 0; i < 17; i++) {
         try {
@@ -96,23 +110,13 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
           final res = await req.close();
           await res.drain<void>();
           sw.stop();
-          if (i > 0) latencies.add(sw.elapsedMilliseconds);
+          if (i > 0) latencies.add(sw.elapsedMicroseconds / 1000);
         } catch (_) {}
       }
     } finally {
       client.close();
     }
-    if (latencies.isEmpty) return (median: null, jitter: null);
-
-    // Jitter = mean absolute difference between consecutive samples (insertion order)
-    int jitterSum = 0;
-    for (int i = 1; i < latencies.length; i++) {
-      jitterSum += (latencies[i] - latencies[i - 1]).abs();
-    }
-    final jitter = latencies.length > 1 ? jitterSum ~/ (latencies.length - 1) : 0;
-
-    final sorted = List.of(latencies)..sort();
-    return (median: sorted[sorted.length ~/ 2], jitter: jitter);
+    return pingStats(latencies);
   }
 
   // ── Parallel stream helpers ───────────────────────────────────────────────
@@ -123,14 +127,6 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     if (warmupMbps < 50) return (streams: 4, bytes: 5000000);
     if (warmupMbps < 200) return (streams: 6, bytes: 10000000);
     return (streams: 8, bytes: 25000000);
-  }
-
-  // Trimmed mean: drop highest + lowest when ≥ 3 samples
-  double _trimmedMean(List<double> values) {
-    if (values.length <= 2) return values.reduce((a, b) => a + b) / values.length;
-    final sorted = List.of(values)..sort();
-    final trimmed = sorted.sublist(1, sorted.length - 1);
-    return trimmed.reduce((a, b) => a + b) / trimmed.length;
   }
 
   Future<double> _parallelDownloadRound(int streams, int bytesPerStream) async {
@@ -197,14 +193,14 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
 
       if (mounted) {
         setState(() {
-          _downloadMbps = _trimmedMean(roundSpeeds);
+          _downloadMbps = trimmedMean(roundSpeeds);
           _progress = (i + 1) / rounds;
           _downloadMin = roundSpeeds.reduce(min);
           _downloadMax = roundSpeeds.reduce(max);
         });
       }
     }
-    return _trimmedMean(roundSpeeds);
+    return trimmedMean(roundSpeeds);
   }
 
   Future<double> _runUpload() async {
@@ -221,24 +217,22 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
 
       if (mounted) {
         setState(() {
-          _uploadMbps = _trimmedMean(roundSpeeds);
+          _uploadMbps = trimmedMean(roundSpeeds);
           _progress = (i + 1) / rounds;
           _uploadMin = roundSpeeds.reduce(min);
           _uploadMax = roundSpeeds.reduce(max);
         });
       }
     }
-    return _trimmedMean(roundSpeeds);
+    return trimmedMean(roundSpeeds);
   }
 
   Future<void> _startTest() async {
     setState(() {
       _downloadMbps = 0;
       _uploadMbps = 0;
-      _pingMs = null;
-      _jitterMs = null;
-      _pingMin = null;
-      _pingMax = null;
+      _ping = null;
+      _pingFailed = false;
       _downloadMin = null;
       _downloadMax = null;
       _uploadMin = null;
@@ -248,13 +242,11 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
       _phase = _Phase.ping;
     });
     try {
-      final pingResult = await _runPing();
+      final ping = await _runPing();
       if (!mounted) return;
       setState(() {
-        _pingMs = pingResult.median;
-        _jitterMs = pingResult.jitter;
-        _pingMin = pingResult.median;
-        _pingMax = pingResult.median;
+        _ping = ping;
+        _pingFailed = ping == null;
         _phase = _Phase.download;
         _progress = 0;
       });
@@ -293,7 +285,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
         _Phase.error => 'Test failed — tap to retry',
       };
 
-  String _pingLabel(int? ms) {
+  String _pingLabel(double? ms) {
     if (ms == null) return '-';
     if (ms <= 20) return 'Excellent';
     if (ms <= 50) return 'Good';
@@ -301,7 +293,7 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     return 'Poor';
   }
 
-  Color _pingColor(int? ms) {
+  Color _pingColor(double? ms) {
     if (ms == null) return Colors.grey;
     if (ms <= 20) return Colors.green;
     if (ms <= 50) return Colors.lightGreen;
@@ -340,6 +332,15 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     final purple = theme.colorScheme.primary;
     final hasDownloadStats = _downloadMin != null;
     final hasUploadStats = _uploadMin != null;
+    // The last test's median stays on screen; before any test, the live ping
+    final ping = _ping;
+    final shownPing = ping?.median ?? _livePingMs?.toDouble();
+    final shownPingText = ping != null
+        ? '${ping.median.toStringAsFixed(1)} ms'
+        : _livePingMs != null
+            ? '$_livePingMs ms'
+            : '-';
+    final grey = Colors.grey.shade600;
 
     return Scaffold(
       appBar: AppBar(title: const Text('Speed Test'), centerTitle: true),
@@ -391,38 +392,56 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
                                 ),
                         const Spacer(),
                         Text(
-                          _pingMs != null ? '$_pingMs ms' : '-',
+                          shownPingText,
                           style: TextStyle(
                             fontSize: 22,
                             fontWeight: FontWeight.bold,
-                            color: _pingColor(_pingMs),
+                            color: _pingColor(shownPing),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          _pingLabel(_pingMs),
+                          _pingLabel(shownPing),
                           style: TextStyle(
                             fontSize: 13,
-                            color: _pingColor(_pingMs),
+                            color: _pingColor(shownPing),
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                       ],
                     ),
-                    if (_pingMin != null) ...[
-                      const SizedBox(height: 10),
+                    if (ping != null) ...[
+                      const SizedBox(height: 8),
+                      Text('Last test · ${ping.count} samples',
+                          style: TextStyle(fontSize: 11, color: grey)),
+                      const SizedBox(height: 6),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          _statChip('Lowest', '$_pingMin ms', Colors.green.shade700),
-                          if (_jitterMs != null) ...[
-                            const SizedBox(width: 20),
-                            _statChip('Jitter', '$_jitterMs ms', Colors.orange.shade700),
-                          ],
+                          _statChip('Lowest', '${ping.min.toStringAsFixed(1)} ms',
+                              Colors.green.shade700),
                           const SizedBox(width: 20),
-                          _statChip('Highest', '$_pingMax ms', Colors.red.shade400),
+                          _statChip('Jitter', '${ping.jitter.toStringAsFixed(1)} ms',
+                              Colors.orange.shade700),
+                          const SizedBox(width: 20),
+                          _statChip('Highest', '${ping.max.toStringAsFixed(1)} ms',
+                              Colors.red.shade400),
                         ],
                       ),
+                      if (_livePingMs != null) ...[
+                        const SizedBox(height: 6),
+                        Text('Live now: $_livePingMs ms',
+                            style: TextStyle(fontSize: 11, color: grey)),
+                      ],
+                    ] else if (_pingFailed) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'Ping test failed: no response from $_host',
+                        style: TextStyle(fontSize: 12, color: Colors.red.shade400),
+                      ),
+                    ] else if (_livePingMs != null) ...[
+                      const SizedBox(height: 6),
+                      Text('Live · every 1.5 s', style: TextStyle(fontSize: 11, color: grey)),
                     ],
                   ],
                 ),

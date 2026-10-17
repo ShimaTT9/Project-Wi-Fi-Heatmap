@@ -16,63 +16,76 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
+                val wifiManager =
+                    applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
                 when (call.method) {
-                    // WifiInfo.getFrequency() — API 21+, works on Android 10
-                    // Returns frequency in MHz (e.g. 2437 = CH 6, 5180 = CH 36)
-                    "getFrequency" -> {
-                        val wifiManager =
-                            applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                        result.success(wifiManager.connectionInfo.frequency)
-                    }
-
-                    // WifiInfo.getWifiStandard() — API 30+ (Android 11+)
-                    // Returns: 4=Wi-Fi 4(n), 5=Wi-Fi 5(ac), 6=Wi-Fi 6(ax), 7=Wi-Fi AD
-                    // Returns -1 on Android 10 and below
-                    "getWifiStandard" -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            val wifiManager =
-                                applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                            result.success(wifiManager.connectionInfo.wifiStandard)
+                    // One snapshot of the connected link from WifiInfo, so RSSI, link speed,
+                    // frequency and BSSID all describe the same moment. Null when not connected.
+                    // SSID/BSSID need the location permission; without it Android hides them.
+                    "getLinkInfo" -> {
+                        @Suppress("DEPRECATION")
+                        val info = wifiManager.connectionInfo
+                        if (info == null || info.frequency <= 0 || info.rssi <= -127) {
+                            result.success(null)
                         } else {
-                            result.success(-1)
+                            result.success(
+                                hashMapOf<String, Any?>(
+                                    "rssi" to info.rssi,
+                                    "linkSpeed" to info.linkSpeed,
+                                    "frequency" to info.frequency,
+                                    "ssid" to info.ssid,
+                                    "bssid" to info.bssid,
+                                    // WifiInfo.getWifiStandard() — API 30+ (Android 11+), -1 before
+                                    "standard" to
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) info.wifiStandard
+                                        else -1,
+                                )
+                            )
                         }
                     }
 
-                    // ScanResult.informationElements BSS Load IE (ID=11) — API 30+ (Android 11+)
-                    // Returns Map<BSSID, utilization%> (0–100). Empty map on Android 10 and below.
-                    // BSS Load IE layout: [0–1] station count, [2] channel utilization (0–255), [3–4] admission capacity
-                    "getChannelUtilization" -> {
+                    // Android API level, e.g. 29 = Android 10
+                    "getSdkInt" -> result.success(Build.VERSION.SDK_INT)
+
+                    // Per-AP details from ScanResult that wifi_scan does not expose — API 30+
+                    // (Android 11+); empty map before. Keyed by lower-case BSSID:
+                    //   util      BSS Load IE (ID 11) channel utilization %, -1 if the AP omits it.
+                    //             IE layout: [0–1] station count, [2] utilization (0–255), [3–4] capacity
+                    //   standard  raw Wi-Fi standard code (8 = Wi-Fi 7, which wifi_scan reports as unknown)
+                    //   width     raw channel width code (5 = 320 MHz, also unknown to wifi_scan)
+                    "getScanDetails" -> {
+                        val map = HashMap<String, HashMap<String, Int>>()
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            val wifiManager =
-                                applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                            val map = HashMap<String, Int>()
                             for (sr in wifiManager.scanResults) {
+                                val bssid = sr.BSSID?.lowercase() ?: continue
+                                var util = -1
                                 for (ie in sr.informationElements) {
                                     if (ie.id == 11) {
                                         val buf = ie.bytes
                                         buf.rewind()
                                         if (buf.remaining() >= 3) {
                                             buf.position(2)
-                                            val raw = buf.get().toInt() and 0xFF
-                                            map[sr.BSSID] = raw * 100 / 255
+                                            util = (buf.get().toInt() and 0xFF) * 100 / 255
                                         }
                                         break
                                     }
                                 }
+                                map[bssid] = hashMapOf(
+                                    "util" to util,
+                                    "standard" to sr.wifiStandard,
+                                    "width" to sr.channelWidth,
+                                )
                             }
-                            result.success(map)
-                        } else {
-                            result.success(HashMap<String, Int>())
                         }
+                        result.success(map)
                     }
+
                     // Native BSSID lookup for connected AP's BSS Load IE — API 30+ (Android 11+)
                     // Reads WifiInfo.getBSSID() then finds the matching ScanResult in the same
                     // WifiManager instance, guaranteeing BSSID format consistency.
                     // Returns utilization% (0–100), or -1 if unavailable / AP omits BSS Load IE.
                     "getConnectedChannelUtilization" -> {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            val wifiManager =
-                                applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
                             val connBssid = wifiManager.connectionInfo?.bssid?.lowercase() ?: ""
                             if (connBssid.isEmpty() || connBssid == "02:00:00:00:00:00") {
                                 result.success(-1)

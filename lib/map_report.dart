@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'heatmap.dart';
+import 'wifi_link.dart';
 
 // ── Signal summary ───────────────────────────────────────────────────────────
 // Stats of the measured points, plus how much of the floor falls in each
@@ -15,6 +16,8 @@ class SignalSummary {
   final double weakest;
   final List<double> coverage; // share of floor area (0–1) per kQualityBands entry
   final double? floorAreaM2; // known only once the scale is set
+  final String? network; // the SSID most points were measured on
+  final int apCount; // distinct access points (BSSIDs) the points came from
 
   const SignalSummary({
     required this.count,
@@ -23,6 +26,8 @@ class SignalSummary {
     required this.weakest,
     required this.coverage,
     this.floorAreaM2,
+    this.network,
+    this.apCount = 0,
   });
 
   double? bandAreaM2(int band) => floorAreaM2 == null ? null : floorAreaM2! * coverage[band];
@@ -43,6 +48,10 @@ SignalSummary? summarizeSignal(List<SignalPoint> points, double aspect, {double?
   }
   final samples = rows * _coverageCols;
   final rssi = points.map((p) => p.rssi);
+  final ssidCounts = <String, int>{};
+  for (final p in points) {
+    if (p.ssid case final ssid?) ssidCounts[ssid] = (ssidCounts[ssid] ?? 0) + 1;
+  }
   return SignalSummary(
     count: points.length,
     average: rssi.reduce((a, b) => a + b) / points.length,
@@ -51,6 +60,10 @@ SignalSummary? summarizeSignal(List<SignalPoint> points, double aspect, {double?
     coverage: [for (final c in counts) c / samples],
     floorAreaM2:
         widthMeters != null && widthMeters > 0 ? widthMeters * widthMeters * aspect : null,
+    network: ssidCounts.isEmpty
+        ? null
+        : ssidCounts.entries.reduce((a, b) => b.value > a.value ? b : a).key,
+    apCount: {for (final p in points) ?p.bssid}.length,
   );
 }
 
@@ -81,23 +94,53 @@ String fileTimestamp(DateTime t) =>
 
 // ── CSV export ───────────────────────────────────────────────────────────────
 // One row per measured point: position in metres once the scale is set,
-// otherwise the lettered grid cell plus % across / down the plan.
+// otherwise the lettered grid cell plus % across / down the plan; then the
+// signal and the access point it came from. Unknown values are left empty.
 
 String signalCsv(List<SignalPoint> points, double aspect, {double? widthMeters}) {
   final w = widthMeters != null && widthMeters > 0 ? widthMeters : null;
-  final out = StringBuffer(w != null
-      ? 'no,x_m,y_m,rssi_dbm,quality,time\n'
-      : 'no,cell,x_pct,y_pct,rssi_dbm,quality,time\n');
+  final out = StringBuffer(w != null ? 'no,x_m,y_m,' : 'no,cell,x_pct,y_pct,')
+    ..write('rssi_dbm,rssi_min,rssi_max,readings,quality,'
+        'ssid,bssid,band_ghz,channel,link_mbps,time\n');
   for (var i = 0; i < points.length; i++) {
     final p = points[i];
-    final where = w != null
-        ? '${(p.x * w).toStringAsFixed(2)},${(p.y * w * aspect).toStringAsFixed(2)}'
-        : '${gridCellLabel(Offset(p.x, p.y), aspect)},'
-            '${(p.x * 100).toStringAsFixed(1)},${(p.y * 100).toStringAsFixed(1)}';
-    final time = p.time == null ? '' : formatTimestamp(p.time!);
-    out.write('${i + 1},$where,${p.rssi.round()},${rssiQuality(p.rssi)},$time\n');
+    final f = p.frequencyMhz;
+    out
+      ..writeAll([
+        i + 1,
+        if (w != null) ...[
+          (p.x * w).toStringAsFixed(2),
+          (p.y * w * aspect).toStringAsFixed(2),
+        ] else ...[
+          gridCellLabel(Offset(p.x, p.y), aspect),
+          (p.x * 100).toStringAsFixed(1),
+          (p.y * 100).toStringAsFixed(1),
+        ],
+        _csvNumber(p.rssi),
+        p.rssiMin ?? '',
+        p.rssiMax ?? '',
+        p.readings,
+        rssiQuality(p.rssi),
+        _csvText(p.ssid),
+        p.bssid ?? '',
+        f == null ? '' : wifiBandGhz(f) ?? '',
+        f == null ? '' : wifiChannel(f) ?? '',
+        p.linkMbps ?? '',
+        p.time == null ? '' : formatTimestamp(p.time!),
+      ], ',')
+      ..write('\n');
   }
   return out.toString();
+}
+
+// Medians can end in .5; whole numbers are written without decimals
+String _csvNumber(double v) => v == v.roundToDouble() ? '${v.toInt()}' : v.toStringAsFixed(1);
+
+// Quotes text that contains a comma, quote or line break (RFC 4180)
+String _csvText(String? s) {
+  if (s == null) return '';
+  if (!s.contains(RegExp(r'[",\r\n]'))) return s;
+  return '"${s.replaceAll('"', '""')}"';
 }
 
 // ── PNG report ───────────────────────────────────────────────────────────────
@@ -126,6 +169,7 @@ Future<Uint8List> renderMapReport({
   codec.dispose();
 
   final aspect = plan.height / plan.width;
+  final summary = summarizeSignal(points, aspect, widthMeters: widthMeters);
   final grey = Colors.grey.shade600;
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder)..scale(pixelRatio);
@@ -134,9 +178,12 @@ Future<Uint8List> renderMapReport({
 
   // Header
   y += _text(canvas, 'SignalScout · $title', Offset(_pad, y), size: 18, weight: FontWeight.bold);
+  final networkName = network ?? summary?.network;
+  final apCount = summary?.apCount ?? 0;
   final info = [
     formatTimestamp(createdAt ?? DateTime.now()),
-    if (network != null) 'Network: $network',
+    if (networkName != null) 'Network: $networkName',
+    if (apCount > 0) '$apCount AP${apCount == 1 ? '' : 's'}',
     widthMeters != null ? 'Floor width: ${widthMeters.toStringAsFixed(1)} m' : 'Scale not set',
   ].join('  ·  ');
   y += 2 + _text(canvas, info, Offset(_pad, y + 2), size: 11, color: grey, maxWidth: _contentWidth);
@@ -178,7 +225,6 @@ Future<Uint8List> renderMapReport({
 
   y = _legend(canvas, y, grey);
 
-  final summary = summarizeSignal(points, aspect, widthMeters: widthMeters);
   if (summary != null) y = _summary(canvas, summary, y + 16, grey);
 
   final picture = recorder.endRecording();

@@ -1,0 +1,122 @@
+import 'dart:math';
+import 'dart:ui' show Offset;
+import 'package:flutter/foundation.dart';
+import 'stats.dart';
+import 'wifi_link.dart';
+
+/// One measurement on the floor plan.
+@immutable
+class SignalPoint {
+  final double x; // 0–1 relative to image width
+  final double y; // 0–1 relative to image height
+  final double rssi; // dBm; the median when several readings were combined
+  final DateTime? time; // when it was measured
+
+  // The access point the reading came from; null when unknown
+  final String? ssid;
+  final String? bssid;
+  final int? frequencyMhz;
+  final int? linkMbps;
+
+  // How many readings were combined into [rssi], and their range
+  final int readings;
+  final int? rssiMin;
+  final int? rssiMax;
+
+  const SignalPoint(
+    this.x,
+    this.y,
+    this.rssi, {
+    this.time,
+    this.ssid,
+    this.bssid,
+    this.frequencyMhz,
+    this.linkMbps,
+    this.readings = 1,
+    this.rssiMin,
+    this.rssiMax,
+  });
+
+  /// A point from the readings taken at one spot: their median RSSI and the
+  /// access point of the latest reading. Readings from another AP (a roam
+  /// during the measurement) are left out, so a point never mixes two APs.
+  factory SignalPoint.fromReadings(
+    double x,
+    double y,
+    List<LinkSample> samples, {
+    DateTime? time,
+  }) {
+    final last = samples.last;
+    final values = [for (final s in samples) if (s.bssid == last.bssid) s.rssi];
+    return SignalPoint(
+      x,
+      y,
+      median([for (final v in values) v.toDouble()]),
+      time: time ?? last.time,
+      ssid: last.ssid,
+      bssid: last.bssid,
+      frequencyMhz: last.frequencyMhz,
+      linkMbps: last.linkMbps,
+      readings: values.length,
+      rssiMin: values.reduce(min),
+      rssiMax: values.reduce(max),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is SignalPoint &&
+      other.x == x &&
+      other.y == y &&
+      other.rssi == rssi &&
+      other.time == time &&
+      other.ssid == ssid &&
+      other.bssid == bssid &&
+      other.frequencyMhz == frequencyMhz &&
+      other.linkMbps == linkMbps &&
+      other.readings == readings &&
+      other.rssiMin == rssiMin &&
+      other.rssiMax == rssiMax;
+
+  @override
+  int get hashCode => Object.hash(
+      x, y, rssi, time, ssid, bssid, frequencyMhz, linkMbps, readings, rssiMin, rssiMax);
+}
+
+/// Collects readings at the spot the user tapped in the Mapper.
+///
+/// Android refreshes RSSI only every few seconds, so the value showing at the
+/// moment of the tap may still come from where the user stood before. The
+/// measurement first waits for a fresh reading — the value or the AP changes,
+/// or [settle] passes — then keeps readings for [collect], and the point uses
+/// their median.
+class SpotMeasurement {
+  static const settle = Duration(seconds: 3);
+  static const collect = Duration(seconds: 3);
+
+  final Offset position; // relative 0–1
+  final DateTime start;
+  final LinkSample? _atTap;
+  DateTime? _freshAt;
+  final List<LinkSample> _readings = [];
+
+  SpotMeasurement(this.position, this.start, this._atTap);
+
+  bool get waitingForFresh => _freshAt == null;
+  int get readingCount => _readings.length;
+
+  /// Adds a reading; returns true once the measurement is complete.
+  bool add(LinkSample reading) {
+    if (_freshAt == null) {
+      final tap = _atTap;
+      final changed = tap == null || reading.rssi != tap.rssi || reading.bssid != tap.bssid;
+      if (!changed && reading.time.difference(start) < settle) return false;
+      _freshAt = reading.time;
+    }
+    _readings.add(reading);
+    return reading.time.difference(_freshAt!) >= collect;
+  }
+
+  SignalPoint toPoint() =>
+      SignalPoint.fromReadings(position.dx, position.dy, _readings, time: start);
+}
