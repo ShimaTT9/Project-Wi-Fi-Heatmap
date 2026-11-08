@@ -1,17 +1,233 @@
-# my_first_app
+# SignalScout
 
-A new Flutter project.
+**Wi-Fi diagnostics and indoor signal mapping on a single Android phone.**
 
-## Getting Started
+SignalScout is a Flutter app for Android that shows *why* a Wi-Fi connection performs the way it does and *where* coverage is weak. It reads four metrics of the connected link, measures internet performance, and maps signal strength onto an imported floor plan, either by tapping measurement points or by walking with pedestrian dead reckoning (PDR). Areas below −75 dBm are marked as dead zones.
 
-This project is a starting point for a Flutter application.
+It was developed as the senior project *Wireless Signal Strength Mapping and Dead Zone Detection System* for 977-401 Digital Engineering Project II at the College of Computing, Prince of Songkla University, Phuket Campus.
 
-A few resources to get you started if this is your first Flutter project:
+## Features
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+### Wi-Fi Scanner
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+- **Network Status Card** with four metrics of the connected link side by side: RSSI, estimated MCS index, channel width and channel utilization, plus a link-quality message.
+- **MCS estimation** from the reported link speed using the IEEE 802.11 PHY rate formula for Wi-Fi 4 to Wi-Fi 7, showing modulation, spatial streams, guard interval and an alternative when two combinations give the same rate.
+- **Channel utilization** from the BSS Load element that access points broadcast (Android 11+).
+- **Nearby networks** sorted by RSSI, each with SSID, BSSID, channel, band, security, Wi-Fi standard, channel width and utilization. Wi-Fi 7 and 320 MHz channels are recognised on Android 11+.
+
+### Speed Test
+
+- Ping, jitter, download and upload measured against Cloudflare's public speed-test endpoints, so no custom server is needed.
+- **Ping:** 17 requests; the first, which includes the TCP and TLS set-up, is discarded. The result is the median of the other 16, and jitter is the mean difference between consecutive samples.
+- **Throughput:** a 1 MB warm-up chooses the load (from 4 × 1 MB up to 8 × 25 MB parallel streams), then 4 rounds are reported as a trimmed mean with the lowest and highest round.
+- A live ping every 1.5 s while the tab is open, shown apart from the last test result.
+
+### Wi-Fi Mapper
+
+- Import a floor plan (PNG or JPG) and optionally set its real-world width to turn the grid into metres.
+- **Tap to measure:** the app waits for a fresh RSSI reading, collects readings for 3 s and stores their median together with the access point they came from.
+- Smooth IDW heatmap on a continuous −30 to −90 dBm scale, switchable heatmap and grid layers, and a long-press probe that shows the interpolated value at any spot.
+- An alert when the phone roams to another access point; a point never mixes readings from two access points.
+
+### Wi-Fi Tracker
+
+- Records RSSI automatically while you walk, without GPS: step detection from the accelerometer and gyroscope, and the compass heading, move the position 0.75 m per step.
+- Walked path and heading arrow drawn on the plan. Tap your true position to correct drift; Undo removes the last point and the path walked to it.
+
+### Summary and export
+
+- Average, strongest and weakest RSSI, and the share of the floor area in each quality band (in m² once the scale is set).
+- Save a PNG report (floor plan, heatmap, legend and summary) to the gallery, or share it.
+- Share every measurement as a CSV file (see [CSV format](#csv-format)).
+
+## Requirements
+
+| Item        | Requirement                                                                            |
+| ----------- | -------------------------------------------------------------------------------------- |
+| Phone       | Android 10 (API 29) or later                                                           |
+| All metrics | Android 11 (API 30) or later for channel utilization and the negotiated Wi-Fi standard |
+| Sensors     | Accelerometer, gyroscope and compass, for the Tracker                                  |
+| Development | Flutter 3.41 (stable channel), Dart 3.11, Android SDK                                  |
+
+iOS is not supported, because iOS does not let third-party apps scan nearby Wi-Fi networks.
+
+## Getting started
+
+```bash
+git clone <repository-url>
+cd <repository-folder>
+flutter pub get
+flutter run --release          # with an Android phone connected over USB
+```
+
+To build an installable APK:
+
+```bash
+flutter build apk --release
+# → build/app/outputs/flutter-apk/app-release.apk
+```
+
+Release builds are currently signed with the debug key. Set up a release signing key before publishing to an app store.
+
+On first launch, allow the location permission and keep Location turned on. Android returns scan results, SSID and BSSID only to apps with location access, even though SignalScout does not use GPS.
+
+## Using the app
+
+**Mapper**
+
+1. Tap **Import Floor Plan** and pick an image.
+2. Optionally tap **Set Scale** and enter the real width of the plan in metres.
+3. Stand at a spot, tap it on the plan and hold still until the point appears (3–6 s).
+4. Repeat across the area, then open the summary (chart icon) to save or share the results.
+
+**Tracker**
+
+1. Import a floor plan and set its scale (required for walking).
+2. Tap **Set Start**, then tap your position on the plan.
+3. Face the direction that is "up" on the plan and tap **Calibrate Heading**.
+4. Tap **Start Walking** and hold the phone flat in front of you, pointing where you walk. Keep the screen on.
+5. Tap your true position whenever the marker drifts. Tap **Stop Walking**, then open the summary.
+
+## Permissions
+
+| Permission                                                       | Purpose                                                                             |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`             | Required by Android to read scan results, SSID and BSSID. The app does not use GPS. |
+| `ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`                     | Read the connected link and request Wi-Fi scans                                     |
+| `NEARBY_WIFI_DEVICES` (Android 13+, `neverForLocation`)      | Wi-Fi scanning on Android 13 and later                                              |
+| `INTERNET`, `ACCESS_NETWORK_STATE`, `CHANGE_NETWORK_STATE` | Speed test and network state                                                        |
+| `WRITE_EXTERNAL_STORAGE` (Android 10 and earlier only)         | Save exported reports to the gallery                                                |
+
+The accelerometer, gyroscope and compass need no permission.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Screens
+    Scanner[Wi-Fi Scanner]
+    Speed[Speed Test]
+    Mapper[Wi-Fi Mapper]
+    Tracker[Wi-Fi Tracker]
+  end
+  subgraph Logic
+    Link["wifi_link.dart<br/>link reader"]
+    MCS["mcs.dart<br/>MCS estimator"]
+    Heat["heatmap.dart<br/>IDW heatmap"]
+    Step["step_detector.dart<br/>step detection"]
+    Report["map_report.dart<br/>summary, CSV, PNG"]
+  end
+  subgraph Platform
+    Native["MainActivity.kt<br/>WifiManager"]
+    Scan[wifi_scan]
+    Sensors["sensors_plus<br/>flutter_compass"]
+    CF["Cloudflare<br/>speed test"]
+  end
+  Scanner --> Link & MCS & Scan & Native
+  Speed --> CF
+  Mapper --> Link & Heat & Report
+  Tracker --> Link & Heat & Step & Report & Sensors
+  Link --> Native
+```
+
+**Reading the connected link.** One native call (`getLinkInfo` in `MainActivity.kt`) returns RSSI, link speed, frequency, SSID, BSSID and the negotiated Wi-Fi standard from `WifiManager`, so all values describe the same moment. `getScanDetails` adds per-AP values that no Flutter package exposes: BSS Load channel utilization and the raw Wi-Fi standard and channel width codes.
+
+**MCS estimation** (`lib/mcs.dart`). Android reports the link speed L but not the MCS index. The app evaluates
+
+```
+Rate = N_SD × N_BPSCS × R × N_SS ÷ (T_DFT + T_GI)
+```
+
+for every candidate generation, channel width, guard interval, one or two spatial streams and MCS, and keeps the combinations whose rate falls in [L − 0.5, L + 1) Mbps, because Android truncates the link speed. Among the matches it prefers the negotiated generation, then the AP's channel width, then the lowest MCS, then the standard guard interval. For example, 433 Mbps on Wi-Fi 5 at 80 MHz is 234 × 8 × 5/6 × 1 ÷ 3.6 µs = 433.3 Mbps: MCS 9, one stream, 0.4 µs guard interval.
+
+**Heatmap** (`lib/heatmap.dart`). Inverse distance weighting with power 2, with distances corrected for the plan's aspect ratio, evaluated on a 60-column mesh whose colours the GPU blends. The Mapper and Tracker rate coverage as Excellent ≥ −55 dBm, Good ≥ −65, Fair ≥ −75 and Dead zone below −75. The Scanner rates the connected link on its own scale: Excellent ≥ −50, Good ≥ −60, Fair ≥ −70, Weak below −70.
+
+**Spot measurement** (`lib/signal_point.dart`). Android refreshes RSSI only every few seconds, so the value at the moment of a tap can belong to the previous spot. After a tap the app waits until the reading or the access point changes, or 3 s pass, then reads every 0.5 s for 3 s and stores the median, minimum and maximum with the access point details.
+
+**Pedestrian dead reckoning** (`lib/step_detector.dart`, `lib/track_mapper_page.dart`). A complementary filter keeps track of which way is up: the gyroscope turns the estimate as the phone turns (du/dt = u × ω) and the accelerometer pulls it back towards gravity (α = 0.02). The acceleration along that axis is smoothed (EMA, α = 0.3) and a slow gravity baseline (α = 0.02) is subtracted. A step counts when the difference rises above 0.9 m/s², at least 400 ms after the previous step. Once the walker keeps a steady pace, the gap must also be at least half the usual interval (the median of the last three), so a stumble right after a step does not count twice. While the phone rotates faster than 1.5 rad/s or accelerates by more than 8 m/s², and for 1 s afterwards, no steps count. Each step moves the position by L = 0.75 m along θ, the compass heading minus the calibration offset: Δx = L·sin θ / W and Δy = −L·cos θ / H, where W and H are the plan's width and height in metres.
+
+**Battery.** Only the visible tab runs its timers and sensors. Everything pauses while the app is in the background, except a Tracker walk in progress.
+
+## CSV format
+
+One row per measurement. The position columns depend on whether the floor-plan scale is set. An empty cell means the value is unknown, for example the SSID and BSSID when location access is denied.
+
+| Column                         | Meaning                                                                            |
+| ------------------------------ | ---------------------------------------------------------------------------------- |
+| `no`                         | Point number                                                                       |
+| `x_m`, `y_m`               | Position in metres from the top-left corner of the plan (scale set)                |
+| `cell`, `x_pct`, `y_pct` | Grid cell (columns A–J, rows 1, 2, 3 …) and position as % of the plan (no scale) |
+| `rssi_dbm`                   | RSSI in dBm; the median when several readings were combined                        |
+| `rssi_min`, `rssi_max`     | Lowest and highest reading at the point                                            |
+| `readings`                   | Number of readings combined                                                        |
+| `quality`                    | Excellent, Good, Fair or Dead zone                                                 |
+| `ssid`, `bssid`            | Network and access point the reading came from                                     |
+| `band_ghz`, `channel`      | Band (2.4, 5 or 6) and channel number                                              |
+| `link_mbps`                  | Link speed reported by Android                                                     |
+| `time`                       | When the point was measured                                                        |
+
+## Project structure
+
+```
+lib/
+├── main.dart               App shell: four tabs, only the visible one runs
+├── wifi_page.dart          Wi-Fi Scanner and Network Status Card
+├── speed_test_page.dart    Speed Test
+├── mapper_page.dart        Wi-Fi Mapper (tap to measure)
+├── track_mapper_page.dart  Wi-Fi Tracker (walk with PDR)
+├── wifi_link.dart          Connected-link reader, channel and band helpers
+├── signal_point.dart       Measurement model and spot measurement
+├── mcs.dart                MCS estimator (802.11 rate formula)
+├── heatmap.dart            IDW, colour scale, grid, probe and legend
+├── step_detector.dart      Step detection from the accelerometer and gyroscope
+├── stats.dart              Median, trimmed mean and jitter
+├── map_report.dart         Summary, CSV and PNG report
+└── summary_sheet.dart      Summary sheet with save and share
+android/app/src/main/kotlin/com/example/my_first_app/MainActivity.kt
+                            Native WifiManager access over a MethodChannel
+test/                       Unit tests
+```
+
+Internal identifiers still use the template name: the Dart package is `my_first_app` and the Android application ID is `com.example.my_first_app`. The app is displayed as SignalScout.
+
+## Testing
+
+```bash
+flutter analyze
+flutter test
+```
+
+59 unit tests cover the MCS estimator, step detection, spot measurement, link parsing and the channel plan, statistics, the summary, CSV export and PNG rendering. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
+
+## Known limitations
+
+- Android lets a foreground app start only 4 Wi-Fi scans in 2 minutes. The app requests a scan every 30 s; between scans the list shows the latest results.
+- Channel utilization and the negotiated Wi-Fi standard need Android 11, and utilization appears only for access points that broadcast the BSS Load element.
+- The MCS is an estimate: some link speeds fit more than one combination, such as 390 Mbps at 80 MHz.
+- PDR error grows with the distance walked: the stride is fixed at 0.75 m and steel or electronics can bend the compass. The phone must point in the walking direction; tap the true position to correct drift.
+- Steps are recognised by the phone's up-and-down motion, so stamping in place at a walking rhythm counts as walking. Running moves the phone as hard as shaking does and is not counted; walk at a normal pace.
+- Android stops sending sensor data to apps in the background, so the Tracker stops counting steps if the screen turns off.
+- IDW does not model walls. Switch the heatmap off to see only the measured points.
+- Measurements stay in memory until exported; closing the app discards them.
+
+## Roadmap
+
+- Geotagged exports (EXIF GPS) and detection of mock locations
+- Heatmap filtered by access point, roaming markers and an access point table
+- In-app guide and explanations of each metric
+- Saving and reloading surveys
+- More map layers, such as link speed and access point coverage
+
+## Acknowledgements
+
+- Speed-test endpoints: [Cloudflare Speed Test](https://speed.cloudflare.com)
+- PHY rate formula and MCS tables: IEEE Std 802.11-2024
+- Flutter packages: [wifi_scan](https://pub.dev/packages/wifi_scan), [network_info_plus](https://pub.dev/packages/network_info_plus), [permission_handler](https://pub.dev/packages/permission_handler), [image_picker](https://pub.dev/packages/image_picker), [flutter_compass](https://pub.dev/packages/flutter_compass), [sensors_plus](https://pub.dev/packages/sensors_plus), [gal](https://pub.dev/packages/gal), [share_plus](https://pub.dev/packages/share_plus)
+
+## Author
+
+**Patcharakorn Zoonboon** (6630613034)
+College of Computing, Prince of Songkla University, Phuket Campus · Semester 1/2026
+
+- Advisor: Mr. Kullawat Chaowanawatee
+- Co-advisors: Dr. Komsan Kanjanasit, Mr. Wisarut Chantara

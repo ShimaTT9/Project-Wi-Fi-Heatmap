@@ -40,12 +40,15 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   double? _rawHeadingDeg;
   double? _headingOffsetDeg;
   int _sessionSteps = 0;
+  int _ignoredSteps = 0; // peaks left out because the phone was shaking
+  bool _shaking = false; // steps are paused while the phone moves too fast
 
   final LinkSampler _sampler = LinkSampler();
   Timer? _pollTimer;
   bool _polling = false;
   StreamSubscription<CompassEvent>? _compassSub;
   StreamSubscription<AccelerometerEvent>? _accelSub;
+  StreamSubscription<GyroscopeEvent>? _gyroSub;
 
   @override
   void initState() {
@@ -64,6 +67,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     _pollTimer?.cancel();
     _compassSub?.cancel();
     _accelSub?.cancel();
+    _gyroSub?.cancel();
     super.dispose();
   }
 
@@ -188,11 +192,25 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     final detector = StepDetector();
     setState(() {
       _sessionSteps = 0;
+      _ignoredSteps = 0;
+      _shaking = false;
       _tracking = true;
     });
+    // Without a gyroscope, steps are counted from the accelerometer alone
+    _gyroSub = gyroscopeEventStream(samplingPeriod: SensorInterval.gameInterval).listen(
+      (e) => detector.addRotation(e.x, e.y, e.z, e.timestamp),
+      onError: (_) {},
+      cancelOnError: true,
+    );
     _accelSub = accelerometerEventStream(samplingPeriod: SensorInterval.gameInterval).listen(
       (e) {
         if (detector.add(e.x, e.y, e.z, e.timestamp)) _advance(1);
+        if (mounted && (detector.ignored != _ignoredSteps || detector.shaking != _shaking)) {
+          setState(() {
+            _ignoredSteps = detector.ignored;
+            _shaking = detector.shaking;
+          });
+        }
       },
       onError: (_) {
         _stopWalking();
@@ -208,6 +226,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   void _stopWalking() {
     _accelSub?.cancel();
     _accelSub = null;
+    _gyroSub?.cancel();
+    _gyroSub = null;
     if (!mounted) {
       _tracking = false;
       return;
@@ -412,7 +432,10 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     final rssi = 'RSSI: ${link.rssi} dBm${link.bssid == null ? '' : ' · AP …${shortBssid(link.bssid!)}'}';
     if (_tracking) {
       final distance = _sessionSteps * _strideMeters;
-      return '$rssi — Walking: $_sessionSteps steps (${distance.toStringAsFixed(1)} m)';
+      final walked = '$_sessionSteps steps (${distance.toStringAsFixed(1)} m)';
+      if (_shaking) return '$rssi — Moving too fast, steps paused · $walked';
+      final ignored = _ignoredSteps == 0 ? '' : ' · $_ignoredSteps ignored (shaking)';
+      return '$rssi — Walking: $walked$ignored';
     }
     return '$rssi — set up, then Start Walking';
   }
