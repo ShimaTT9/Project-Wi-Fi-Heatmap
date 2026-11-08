@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:image_picker/image_picker.dart';
 import 'geotag.dart';
 import 'heatmap.dart';
+import 'scale_tool.dart';
 import 'summary_sheet.dart';
 import 'wifi_link.dart';
 
@@ -27,6 +29,7 @@ class _MapperPageState extends State<MapperPage> {
   bool _showHeatmap = true;
   Offset? _probe; // long-press inspection point, relative 0–1 coords
   double? _floorWidthMeters;
+  TwoPointScale? _scalePick; // set while the scale's two points are placed
 
   final LinkSampler _sampler = LinkSampler();
   Timer? _pollTimer;
@@ -134,12 +137,51 @@ class _MapperPageState extends State<MapperPage> {
       _points.clear();
       _measuring = null;
       _floorWidthMeters = null;
+      _scalePick = null;
     });
   }
 
   Future<void> _setScale() async {
-    final result = await askFloorWidthMeters(context, _floorWidthMeters);
+    final method = await askScaleMethod(context, _floorWidthMeters);
+    if (method == null || !mounted) return;
+    if (method == ScaleMethod.twoPoints) {
+      setState(() => _scalePick = TwoPointScale());
+      return;
+    }
+    final double? result;
+    if (method == ScaleMethod.width) {
+      result = await askFloorWidthMeters(context, _floorWidthMeters);
+    } else {
+      result = await askPixelScaleWidth(context, _imageSize!.width);
+    }
     if (result != null && mounted) setState(() => _floorWidthMeters = result);
+  }
+
+  // While setting the scale, taps place its ends instead of measuring
+  void _tapScale(TwoPointScale pick, Offset rel, Size size) {
+    if (!pick.place(rel, size)) {
+      _snack('Pick two points further apart');
+      return;
+    }
+    setState(() {});
+  }
+
+  void _startScaleDrag(TwoPointScale pick, Offset rel, Size size) {
+    HapticFeedback.selectionClick();
+    setState(() => pick.startDrag(rel, size));
+  }
+
+  Future<void> _finishScale() async {
+    final pick = _scalePick;
+    if (pick == null) return;
+    final width = await askTwoPointWidth(context, pick, _imageSize!.height / _imageSize!.width);
+    // Cancelled: the ends stay where they are
+    if (width == null || !mounted || _scalePick != pick) return;
+    setState(() {
+      _floorWidthMeters = width;
+      _scalePick = null;
+    });
+    _snack('Scale set: the plan is ${width.toStringAsFixed(1)} m wide');
   }
 
   Offset _toRelative(Offset local, Size size) => Offset(
@@ -150,6 +192,11 @@ class _MapperPageState extends State<MapperPage> {
   // FR-11: A tap starts a measurement at that spot; the point is added once
   // fresh readings are in (see SpotMeasurement)
   void _onTapUp(TapUpDetails details, Size widgetSize) {
+    final pick = _scalePick;
+    if (pick != null) {
+      _tapScale(pick, _toRelative(details.localPosition, widgetSize), widgetSize);
+      return;
+    }
     if (_measuring != null) {
       _snack('Still measuring the last point — hold still');
       return;
@@ -276,13 +323,20 @@ class _MapperPageState extends State<MapperPage> {
                   ActionChip(
                     avatar: const Icon(Icons.straighten, size: 16),
                     label: Text(_floorWidthMeters != null
-                        ? 'Scale: ${_floorWidthMeters!.toStringAsFixed(1)} m'
+                        ? 'Scale: ${_floorWidthMeters!.toStringAsFixed(1)} m wide'
                         : 'Set Scale'),
                     onPressed: _setScale,
                   ),
                   GpsChip(geo: _geo),
                 ],
               ),
+            ),
+
+          if (_scalePick != null)
+            ScaleModeBar(
+              text: _scalePick!.instruction,
+              onCancel: () => setState(() => _scalePick = null),
+              onDone: _scalePick!.complete && !_scalePick!.dragging ? _finishScale : null,
             ),
 
           if (_imageBytes != null)
@@ -343,13 +397,37 @@ class _MapperPageState extends State<MapperPage> {
           child: LayoutBuilder(
             builder: (ctx, constraints) {
               final size = Size(constraints.maxWidth, constraints.maxHeight);
+              final scale = _scalePick;
+              final dragged = scale?.draggedEnd;
+              // While setting the scale, a long press drags an end instead of
+              // showing the probe
               return GestureDetector(
                 onTapUp: (d) => _onTapUp(d, size),
-                onLongPressStart: (d) =>
-                    setState(() => _probe = _toRelative(d.localPosition, size)),
-                onLongPressMoveUpdate: (d) =>
-                    setState(() => _probe = _toRelative(d.localPosition, size)),
-                onLongPressEnd: (_) => setState(() => _probe = null),
+                onLongPressStart: (d) {
+                  final rel = _toRelative(d.localPosition, size);
+                  if (scale != null) {
+                    _startScaleDrag(scale, rel, size);
+                  } else {
+                    setState(() => _probe = rel);
+                  }
+                },
+                onLongPressMoveUpdate: (d) {
+                  final rel = _toRelative(d.localPosition, size);
+                  setState(() {
+                    if (scale != null) {
+                      scale.drag(rel);
+                    } else {
+                      _probe = rel;
+                    }
+                  });
+                },
+                onLongPressEnd: (_) => setState(() {
+                  if (scale != null) {
+                    scale.endDrag();
+                  } else {
+                    _probe = null;
+                  }
+                }),
                 child: Stack(
                   children: [
                     // FR-10: floor plan image
@@ -409,6 +487,12 @@ class _MapperPageState extends State<MapperPage> {
                           child: const CircularProgressIndicator(strokeWidth: 3),
                         ),
                       ),
+                    if (scale != null)
+                      Positioned.fill(
+                        child: CustomPaint(painter: ScaleLinePainter(scale.a, scale.b)),
+                      ),
+                    if (dragged != null)
+                      ScaleLoupe(image: _imageBytes!, focus: dragged, size: size),
                     if (_probe != null)
                       SignalProbe(
                         points: _points,

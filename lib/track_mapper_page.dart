@@ -3,11 +3,13 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:image_picker/image_picker.dart';
 import 'package:flutter_compass/flutter_compass.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 import 'geotag.dart';
 import 'heatmap.dart';
+import 'scale_tool.dart';
 import 'step_detector.dart';
 import 'summary_sheet.dart';
 import 'wifi_link.dart';
@@ -33,6 +35,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
 
   // Indoor PDR (pedestrian dead reckoning) tracking state
   double? _floorWidthMeters;
+  TwoPointScale? _scalePick; // set while the scale's two points are placed
   final double _strideMeters = 0.75;
   bool _settingStart = false;
   bool _tracking = false;
@@ -155,17 +158,73 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       _path.clear();
       _headingOffsetDeg = null;
       _settingStart = false;
+      _scalePick = null;
     });
+  }
+
+  void _snack(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+    );
   }
 
   // The real-world width also converts step displacement (meters) into
   // relative image coordinates.
   Future<void> _setScale() async {
-    final result = await askFloorWidthMeters(context, _floorWidthMeters);
+    if (_tracking) {
+      _snack('Stop walking before changing the scale');
+      return;
+    }
+    final method = await askScaleMethod(context, _floorWidthMeters);
+    if (method == null || !mounted) return;
+    if (method == ScaleMethod.twoPoints) {
+      setState(() {
+        _scalePick = TwoPointScale();
+        _settingStart = false;
+      });
+      return;
+    }
+    final double? result;
+    if (method == ScaleMethod.width) {
+      result = await askFloorWidthMeters(context, _floorWidthMeters);
+    } else {
+      result = await askPixelScaleWidth(context, _imageSize!.width);
+    }
     if (result != null && mounted) setState(() => _floorWidthMeters = result);
   }
 
-  void _toggleSetStart() => setState(() => _settingStart = !_settingStart);
+  // While setting the scale, taps place its ends instead of setting the start
+  // or correcting drift
+  void _tapScale(TwoPointScale pick, Offset rel, Size size) {
+    if (!pick.place(rel, size)) {
+      _snack('Pick two points further apart');
+      return;
+    }
+    setState(() {});
+  }
+
+  void _startScaleDrag(TwoPointScale pick, Offset rel, Size size) {
+    HapticFeedback.selectionClick();
+    setState(() => pick.startDrag(rel, size));
+  }
+
+  Future<void> _finishScale() async {
+    final pick = _scalePick;
+    if (pick == null) return;
+    final width = await askTwoPointWidth(context, pick, _imageSize!.height / _imageSize!.width);
+    // Cancelled: the ends stay where they are
+    if (width == null || !mounted || _scalePick != pick) return;
+    setState(() {
+      _floorWidthMeters = width;
+      _scalePick = null;
+    });
+    _snack('Scale set: the plan is ${width.toStringAsFixed(1)} m wide');
+  }
+
+  void _toggleSetStart() => setState(() {
+        _settingStart = !_settingStart;
+        _scalePick = null;
+      });
 
   void _calibrateHeading() {
     if (_rawHeadingDeg == null) {
@@ -203,6 +262,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       _ignoredSteps = 0;
       _shaking = false;
       _tracking = true;
+      _scalePick = null;
     });
     // Without a gyroscope, steps are counted from the accelerometer alone
     _gyroSub = gyroscopeEventStream(samplingPeriod: SensorInterval.gameInterval).listen(
@@ -283,6 +343,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   // Tap sets the start point, or corrects drift while walking
   void _onTapUp(TapUpDetails details, Size widgetSize) {
     final rel = _toRelative(details.localPosition, widgetSize);
+
+    final pick = _scalePick;
+    if (pick != null) {
+      _tapScale(pick, rel, widgetSize);
+      return;
+    }
 
     if (_settingStart) {
       setState(() {
@@ -397,6 +463,13 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
           // ── Indoor PDR tracking controls ───────────────────────────────
           if (_imageBytes != null) _buildTrackingControls(),
 
+          if (_scalePick != null)
+            ScaleModeBar(
+              text: _scalePick!.instruction,
+              onCancel: () => setState(() => _scalePick = null),
+              onDone: _scalePick!.complete && !_scalePick!.dragging ? _finishScale : null,
+            ),
+
           if (_imageBytes != null)
             MapLayerBar(
               showGrid: _showGrid,
@@ -462,7 +535,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
             ActionChip(
               avatar: const Icon(Icons.straighten, size: 16),
               label: Text(_floorWidthMeters != null
-                  ? 'Scale: ${_floorWidthMeters!.toStringAsFixed(1)} m'
+                  ? 'Scale: ${_floorWidthMeters!.toStringAsFixed(1)} m wide'
                   : 'Set Scale'),
               onPressed: _setScale,
             ),
@@ -513,13 +586,37 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
           child: LayoutBuilder(
             builder: (ctx, constraints) {
               final size = Size(constraints.maxWidth, constraints.maxHeight);
+              final scale = _scalePick;
+              final dragged = scale?.draggedEnd;
+              // While setting the scale, a long press drags an end instead of
+              // showing the probe
               return GestureDetector(
                 onTapUp: (d) => _onTapUp(d, size),
-                onLongPressStart: (d) =>
-                    setState(() => _probe = _toRelative(d.localPosition, size)),
-                onLongPressMoveUpdate: (d) =>
-                    setState(() => _probe = _toRelative(d.localPosition, size)),
-                onLongPressEnd: (_) => setState(() => _probe = null),
+                onLongPressStart: (d) {
+                  final rel = _toRelative(d.localPosition, size);
+                  if (scale != null) {
+                    _startScaleDrag(scale, rel, size);
+                  } else {
+                    setState(() => _probe = rel);
+                  }
+                },
+                onLongPressMoveUpdate: (d) {
+                  final rel = _toRelative(d.localPosition, size);
+                  setState(() {
+                    if (scale != null) {
+                      scale.drag(rel);
+                    } else {
+                      _probe = rel;
+                    }
+                  });
+                },
+                onLongPressEnd: (_) => setState(() {
+                  if (scale != null) {
+                    scale.endDrag();
+                  } else {
+                    _probe = null;
+                  }
+                }),
                 child: Stack(
                   children: [
                     // FR-10: floor plan image
@@ -589,6 +686,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                           ),
                         ),
                       ),
+                    if (scale != null)
+                      Positioned.fill(
+                        child: CustomPaint(painter: ScaleLinePainter(scale.a, scale.b)),
+                      ),
+                    if (dragged != null)
+                      ScaleLoupe(image: _imageBytes!, focus: dragged, size: size),
                     if (_probe != null)
                       SignalProbe(
                         points: _points,

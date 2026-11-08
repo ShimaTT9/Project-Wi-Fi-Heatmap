@@ -172,35 +172,6 @@ String gridPositionLabel(Offset rel, Size size, double? widthMeters) {
       'y ${(rel.dy * heightMeters).toStringAsFixed(1)} m';
 }
 
-// Asks for the floor plan's real-world width, which turns the grid into metres.
-// Returns null if cancelled or invalid.
-Future<double?> askFloorWidthMeters(BuildContext context, double? current) async {
-  final controller = TextEditingController(text: current?.toStringAsFixed(1) ?? '');
-  final result = await showDialog<double>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('Set Floor Plan Scale'),
-      content: TextField(
-        controller: controller,
-        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-        autofocus: true,
-        decoration: const InputDecoration(
-          labelText: 'Real-world width (meters)',
-          hintText: 'e.g. 20',
-        ),
-      ),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, double.tryParse(controller.text)),
-          child: const Text('Save'),
-        ),
-      ],
-    ),
-  );
-  return result != null && result > 0 ? result : null;
-}
-
 class GridPainter extends CustomPainter {
   final double? widthMeters;
   const GridPainter({this.widthMeters});

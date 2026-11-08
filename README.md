@@ -24,7 +24,7 @@ It was developed as the senior project *Wireless Signal Strength Mapping and Dea
 
 ### Wi-Fi Mapper
 
-- Import a floor plan (PNG or JPG) and optionally set its real-world width to turn the grid into metres.
+- Import a floor plan (PNG or JPG) and optionally set its scale to turn the grid into metres: mark two points a known distance apart, such as the ends of a wall, dragging them into place under a magnifier, and enter that distance; type the plan's real width; or, for a plan drawn to scale, enter how many centimetres one pixel stands for.
 - **Tap to measure:** the app waits for a fresh RSSI reading, collects readings for 3 s and stores their median together with the access point they came from.
 - Smooth IDW heatmap on a continuous −30 to −90 dBm scale, switchable heatmap and grid layers, and a long-press probe that shows the interpolated value at any spot.
 - An alert when the phone roams to another access point; a point never mixes readings from two access points.
@@ -88,13 +88,13 @@ On first launch, allow the location permission and keep Location turned on. Andr
 **Mapper**
 
 1. Tap **Import Floor Plan** and pick an image.
-2. Optionally tap **Set Scale** and enter the real width of the plan in metres.
+2. Optionally tap **Set Scale**. Choose **Measure a known distance** and tap near both ends of something whose length you know, such as a wall or a door. Hold and drag each end into place; a magnifier shows the spot under your finger. Tap **Done** and enter the length in metres. Or choose **Enter the plan's width** and type the real width of the whole plan. For a plan drawn with a fixed size per pixel, choose **Plan drawn to scale** and enter how many centimetres one pixel stands for (1 by default).
 3. Stand at a spot, tap it on the plan and hold still until the point appears (3–6 s).
 4. Repeat across the area, then open the summary (chart icon) to save or share the results.
 
 **Tracker**
 
-1. Import a floor plan and set its scale (required for walking).
+1. Import a floor plan and set its scale as in the Mapper (required for walking).
 2. Tap **Set Start**, then tap your position on the plan.
 3. Face the direction that is "up" on the plan and tap **Calibrate Heading**.
 4. Tap **Start Walking** and hold the phone flat in front of you, pointing where you walk. Keep the screen on.
@@ -158,6 +158,8 @@ for every candidate generation, channel width, guard interval, one or two spatia
 
 **Heatmap** (`lib/heatmap.dart`). Inverse distance weighting with power 2, with distances corrected for the plan's aspect ratio, evaluated on a 60-column mesh whose colours the GPU blends. The Mapper and Tracker rate coverage as Excellent ≥ −55 dBm, Good ≥ −65, Fair ≥ −75 and Dead zone below −75. The Scanner rates the connected link on its own scale: Excellent ≥ −50, Good ≥ −60, Fair ≥ −70, Weak below −70.
 
+**Floor plan scale** (`lib/scale_tool.dart`). Positions are stored as fractions of the plan's width and height, and the scale is the plan's real width W. Two points d metres apart, Δx and Δy apart as fractions of the plan, give W = d ÷ √(Δx² + (Δy·r)²), where r is the image's height ÷ width. The two points must be at least 40 px apart on screen, because over a short line a slip of the finger changes the scale a lot. A plan drawn at c centimetres per pixel and N pixels wide is W = N × c ÷ 100 metres wide; this holds only for plans drawn to that scale, not for photos, scans or screenshots of a plan.
+
 **Spot measurement** (`lib/signal_point.dart`). Android refreshes RSSI only every few seconds, so the value at the moment of a tap can belong to the previous spot. After a tap the app waits until the reading or the access point changes, or 3 s pass, then reads every 0.5 s for 3 s and stores the median, minimum and maximum with the access point details.
 
 **Pedestrian dead reckoning** (`lib/step_detector.dart`, `lib/track_mapper_page.dart`). A complementary filter keeps track of which way is up: the gyroscope turns the estimate as the phone turns (du/dt = u × ω) and the accelerometer pulls it back towards gravity (α = 0.02). The acceleration along that axis is smoothed (EMA, α = 0.3) and a slow gravity baseline (α = 0.02) is subtracted. A step counts when the difference rises above 0.9 m/s², at least 400 ms after the previous step. Once the walker keeps a steady pace, the gap must also be at least half the usual interval (the median of the last three), so a stumble right after a step does not count twice. While the phone rotates faster than 1.5 rad/s or accelerates by more than 8 m/s², and for 1 s afterwards, no steps count. Each step moves the position by L = 0.75 m along θ, the compass heading minus the calibration offset: Δx = L·sin θ / W and Δy = −L·cos θ / H, where W and H are the plan's width and height in metres.
@@ -198,6 +200,7 @@ lib/
 ├── signal_point.dart       Measurement model and spot measurement
 ├── mcs.dart                MCS estimator (802.11 rate formula)
 ├── heatmap.dart            IDW, colour scale, grid, probe and legend
+├── scale_tool.dart         Floor plan scale from two points or the plan's width
 ├── step_detector.dart      Step detection from the accelerometer and gyroscope
 ├── stats.dart              Median, trimmed mean and jitter
 ├── geotag.dart             Location fixes, GPS chip, EXIF for JPG and PNG
@@ -220,7 +223,7 @@ flutter analyze
 flutter test
 ```
 
-77 unit tests cover the MCS estimator, step detection, spot measurement, link parsing and the channel plan, statistics, the summary, CSV export, PNG rendering, the EXIF GPS tags (read back with an independent parser), the PDF report and the ZIP. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
+93 unit tests cover the MCS estimator, step detection, the floor plan scale, spot measurement, link parsing and the channel plan, statistics, the summary, CSV export, PNG rendering, the EXIF GPS tags (read back with an independent parser), the PDF report and the ZIP. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
 
 ## Known limitations
 
