@@ -1,14 +1,17 @@
 import 'dart:convert';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:share_plus/share_plus.dart';
+import 'export_files.dart';
+import 'geotag.dart';
 import 'heatmap.dart';
 import 'map_report.dart';
+import 'pdf_report.dart';
 import 'wifi_link.dart';
 
-// Bottom sheet with the signal summary and PNG / CSV export. Works on a
-// snapshot, so a walk still running in the Tracker doesn't change it.
+// Bottom sheet with the signal summary and the exports. Works on a snapshot,
+// so a walk still running in the Tracker doesn't change it.
 Future<void> showSignalSummary(
   BuildContext context, {
   required String title,
@@ -65,6 +68,7 @@ class _SummarySheet extends StatefulWidget {
 class _SummarySheetState extends State<_SummarySheet> {
   late final SignalSummary _summary =
       summarizeSignal(widget.points, widget.aspect, widthMeters: widget.widthMeters)!;
+  late final _where = surveyLocation(widget.points);
   final DateTime _createdAt = DateTime.now();
   // The network the points were measured on; for points without that detail,
   // the network the phone is on now
@@ -73,6 +77,8 @@ class _SummarySheetState extends State<_SummarySheet> {
       : LinkSampler().read().then((link) => link?.ssid);
   String? _network;
   Uint8List? _png;
+  Uint8List? _jpg;
+  Uint8List? _pdf;
   bool _busy = false;
   String? _status;
   bool _statusIsError = false;
@@ -89,17 +95,44 @@ class _SummarySheetState extends State<_SummarySheet> {
       'signalscout_${widget.title.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '_')}'
       '_${fileTimestamp(_createdAt)}';
 
-  Future<Uint8List> _reportPng() async => _png ??= await renderMapReport(
-        floorPlan: widget.floorPlan,
-        points: widget.points,
-        title: widget.title,
-        widthMeters: widget.widthMeters,
-        path: widget.path,
-        showGrid: widget.showGrid,
-        showHeatmap: widget.showHeatmap,
-        network: await _networkFuture,
-        createdAt: _createdAt,
+  // EXIF for both images: the app, the time and the survey location
+  Uint8List get _exif => exifTiff(
+        created: _createdAt,
+        description: 'SignalScout ${widget.title} report'
+            '${_where.mocked ? '; location may be simulated' : ''}',
+        location: _where.fix,
       );
+
+  Future<Uint8List> _reportPng() async => _png ??= pngWithExif(
+        await renderMapReport(
+          floorPlan: widget.floorPlan,
+          points: widget.points,
+          title: widget.title,
+          widthMeters: widget.widthMeters,
+          path: widget.path,
+          showGrid: widget.showGrid,
+          showHeatmap: widget.showHeatmap,
+          network: await _networkFuture,
+          createdAt: _createdAt,
+        ),
+        _exif,
+      );
+
+  Future<Uint8List> _reportJpg() async =>
+      _jpg ??= jpegWithExif(await pngToJpeg(await _reportPng()), _exif);
+
+  Future<Uint8List> _reportPdf() async => _pdf ??= await renderPdfReport(
+        reportJpeg: await _reportJpg(),
+        points: widget.points,
+        aspect: widget.aspect,
+        title: widget.title,
+        createdAt: _createdAt,
+        widthMeters: widget.widthMeters,
+        network: await _networkFuture,
+      );
+
+  Uint8List _csv() =>
+      utf8.encode(signalCsv(widget.points, widget.aspect, widthMeters: widget.widthMeters));
 
   void _setStatus(String message, {bool error = false}) {
     if (!mounted) return;
@@ -118,6 +151,8 @@ class _SummarySheetState extends State<_SummarySheet> {
       await action();
     } on GalException catch (e) {
       _setStatus(e.type.message, error: true);
+    } on PlatformException catch (e) {
+      _setStatus(e.message ?? 'Export failed', error: true);
     } catch (e) {
       _setStatus('Export failed: $e', error: true);
     } finally {
@@ -125,13 +160,35 @@ class _SummarySheetState extends State<_SummarySheet> {
     }
   }
 
-  Future<void> _saveToGallery() => _run(() async {
+  Future<void> _saveImage(Future<Uint8List> Function() image, String format) => _run(() async {
         if (!await Gal.requestAccess(toAlbum: true)) {
           _setStatus('Gallery permission denied', error: true);
           return;
         }
-        await Gal.putImageBytes(await _reportPng(), album: 'SignalScout', name: _fileName);
-        _setStatus('Saved to Gallery (SignalScout album)');
+        await Gal.putImageBytes(await image(), album: 'SignalScout', name: _fileName);
+        _setStatus('$format saved to Gallery (SignalScout album)');
+      });
+
+  Future<void> _saveFile(String extension, String mimeType, Future<Uint8List> Function() bytes) =>
+      _run(() async {
+        final path = await saveToDownloads('$_fileName.$extension', mimeType, await bytes());
+        _setStatus('Saved to $path');
+      });
+
+  Future<void> _saveZip() => _saveFile('zip', 'application/zip', () async {
+        final fix = _where.fix;
+        return exportZip(
+          {
+            '$_fileName.png': await _reportPng(),
+            '$_fileName.jpg': await _reportJpg(),
+            '$_fileName.csv': _csv(),
+            '$_fileName.pdf': await _reportPdf(),
+          },
+          // Plain ASCII: ZIP tools read the comment in an old code page
+          comment: 'SignalScout ${widget.title}, ${formatTimestamp(_createdAt)}, '
+              '${fix == null ? 'no GPS fix' : 'GPS ${fix.latitude.toStringAsFixed(6)}, '
+                  '${fix.longitude.toStringAsFixed(6)} (accuracy ${fix.accuracyM.round()} m)'}',
+        );
       });
 
   Future<void> _shareImage() => _run(() async {
@@ -143,9 +200,8 @@ class _SummarySheetState extends State<_SummarySheet> {
       });
 
   Future<void> _shareCsv() => _run(() async {
-        final csv = signalCsv(widget.points, widget.aspect, widthMeters: widget.widthMeters);
         await SharePlus.instance.share(ShareParams(
-          files: [XFile.fromData(utf8.encode(csv), mimeType: 'text/csv')],
+          files: [XFile.fromData(_csv(), mimeType: 'text/csv')],
           fileNameOverrides: ['$_fileName.csv'],
           title: 'Wi-Fi measurements',
         ));
@@ -176,6 +232,8 @@ class _SummarySheetState extends State<_SummarySheet> {
               ].join(' · '),
               style: TextStyle(fontSize: 13, color: grey),
             ),
+            const SizedBox(height: 4),
+            _locationRow(grey),
             const SizedBox(height: 16),
 
             // ── Measured values ─────────────────────────────────────────
@@ -205,10 +263,18 @@ class _SummarySheetState extends State<_SummarySheet> {
             const SizedBox(height: 20),
 
             // ── Export ──────────────────────────────────────────────────
-            FilledButton.icon(
-              onPressed: _busy ? null : _saveToGallery,
-              icon: const Icon(Icons.download),
-              label: const Text('Save Image to Gallery'),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: _busy ? null : () => _saveImage(_reportPng, 'Image'),
+                    icon: const Icon(Icons.download),
+                    label: const Text('Save Image to Gallery'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _moreMenu(),
+              ],
             ),
             const SizedBox(height: 8),
             Row(
@@ -250,6 +316,63 @@ class _SummarySheetState extends State<_SummarySheet> {
                   ],
                 ),
               ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // Where the survey was made; every exported file carries it
+  Widget _locationRow(Color grey) {
+    final fix = _where.fix;
+    final (IconData icon, Color color, String text) = fix == null
+        ? (Icons.location_off, Colors.orange.shade800,
+            'No GPS fix: exported files carry no location')
+        : _where.mocked
+            ? (Icons.wrong_location, Colors.orange.shade800,
+                'GPS ${fix.label} · may be simulated by a mock-location app')
+            : (Icons.location_on, grey, 'GPS ${fix.label} · saved in every exported file');
+    return Row(
+      children: [
+        Icon(icon, size: 14, color: color),
+        const SizedBox(width: 4),
+        Expanded(child: Text(text, style: TextStyle(fontSize: 12, color: color))),
+      ],
+    );
+  }
+
+  Widget _moreMenu() {
+    final enabled = !_busy;
+    return MenuAnchor(
+      menuChildren: [
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.image_outlined),
+          onPressed: enabled ? () => _saveImage(_reportJpg, 'JPG') : null,
+          child: const Text('Save JPG to Gallery'),
+        ),
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.table_chart_outlined),
+          onPressed: enabled ? () => _saveFile('csv', 'text/csv', () async => _csv()) : null,
+          child: const Text('Save CSV to Downloads'),
+        ),
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.picture_as_pdf_outlined),
+          onPressed: enabled ? () => _saveFile('pdf', 'application/pdf', _reportPdf) : null,
+          child: const Text('Save PDF report'),
+        ),
+        MenuItemButton(
+          leadingIcon: const Icon(Icons.folder_zip_outlined),
+          onPressed: enabled ? _saveZip : null,
+          child: const Text('Save all as ZIP'),
+        ),
+      ],
+      builder: (context, controller, _) => OutlinedButton(
+        onPressed: enabled ? () => controller.isOpen ? controller.close() : controller.open() : null,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('More'),
+            Icon(controller.isOpen ? Icons.arrow_drop_down : Icons.arrow_drop_up),
           ],
         ),
       ),

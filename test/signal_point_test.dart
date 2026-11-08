@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:my_first_app/geotag.dart';
 import 'package:my_first_app/signal_point.dart';
 import 'package:my_first_app/wifi_link.dart';
 
@@ -75,6 +76,15 @@ void main() {
       final m = SpotMeasurement(const Offset(0.5, 0.5), t0, atTap);
       m.add(reading(0.5, -50, bssid: apB));
       expect(m.waitingForFresh, isFalse);
+    });
+
+    test('the point keeps the location it was measured at', () {
+      final geo = GeoFix(latitude: 7.89, longitude: 98.35, accuracyM: 15, time: t0);
+      final m = SpotMeasurement(const Offset(0.5, 0.5), t0, atTap)
+        ..add(reading(1.0, -66))
+        ..add(reading(4.0, -64));
+      expect(m.toPoint(geo: geo).geo, geo);
+      expect(m.toPoint().geo, isNull);
     });
   });
 }

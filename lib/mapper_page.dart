@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import 'geotag.dart';
 import 'heatmap.dart';
 import 'summary_sheet.dart';
 import 'wifi_link.dart';
@@ -30,6 +31,9 @@ class _MapperPageState extends State<MapperPage> {
   final LinkSampler _sampler = LinkSampler();
   Timer? _pollTimer;
   bool _polling = false;
+  late final GeoTracker _geo = GeoTracker(() {
+    if (mounted) setState(() {});
+  });
 
   // Faster than Android's own RSSI refresh, so a new value is seen promptly
   static const _pollInterval = Duration(milliseconds: 500);
@@ -63,11 +67,13 @@ class _MapperPageState extends State<MapperPage> {
     _pollTimer?.cancel();
     _poll();
     _pollTimer = Timer.periodic(_pollInterval, (_) => _poll());
+    _geo.start();
   }
 
   void _stopPolling() {
     _pollTimer?.cancel();
     _pollTimer = null;
+    _geo.stop();
   }
 
   Future<void> _poll() async {
@@ -95,7 +101,7 @@ class _MapperPageState extends State<MapperPage> {
       setState(() {
         _link = reading;
         if (measuring.add(reading)) {
-          _points.add(measuring.toPoint());
+          _points.add(measuring.toPoint(geo: _geo.current));
           _measuring = null;
         }
       });
@@ -264,6 +270,8 @@ class _MapperPageState extends State<MapperPage> {
               color: Colors.grey.shade50,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               child: Wrap(
+                spacing: 8,
+                runSpacing: 4,
                 children: [
                   ActionChip(
                     avatar: const Icon(Icons.straighten, size: 16),
@@ -272,6 +280,7 @@ class _MapperPageState extends State<MapperPage> {
                         : 'Set Scale'),
                     onPressed: _setScale,
                   ),
+                  GpsChip(geo: _geo),
                 ],
               ),
             ),

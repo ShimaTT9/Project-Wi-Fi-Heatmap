@@ -42,6 +42,12 @@ dependencies:
   sensors_plus: ^7.1.0
   gal: ^2.3.3
   share_plus: ^12.0.2
+  geolocator: ^14.0.2
+  pdf: ^3.12.0
+  archive: ^4.0.9
+  # pdf decodes images with this package and allows archive only below 4.1;
+  # image 4.11 needs a newer archive, so it is held below that
+  image: ">=4.1.0 <4.11.0"
 
 dev_dependencies:
   flutter_test:

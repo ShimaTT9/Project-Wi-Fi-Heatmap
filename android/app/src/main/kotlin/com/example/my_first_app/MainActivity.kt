@@ -1,18 +1,65 @@
 package com.example.my_first_app
 
+import android.annotation.TargetApi
+import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 
 class MainActivity : FlutterActivity() {
 
     private val CHANNEL = "com.example.my_first_app/wifi"
+    private val FILES_CHANNEL = "com.example.my_first_app/files"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        // Exported reports. Both calls run off the main thread.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FILES_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    // JPEG of a PNG image; Bitmap.compress is far faster than encoding in Dart
+                    "pngToJpeg" -> {
+                        val png = call.argument<ByteArray>("png")!!
+                        val quality = call.argument<Int>("quality") ?: 92
+                        inBackground(result) {
+                            val bitmap = BitmapFactory.decodeByteArray(png, 0, png.size)
+                                ?: throw IllegalArgumentException("Not an image")
+                            val out = ByteArrayOutputStream()
+                            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                            bitmap.recycle()
+                            out.toByteArray()
+                        }
+                    }
+
+                    // Writes a file to Download/SignalScout; returns where it went
+                    "saveToDownloads" -> {
+                        val name = call.argument<String>("name")!!
+                        val mime = call.argument<String>("mime")!!
+                        val bytes = call.argument<ByteArray>("bytes")!!
+                        inBackground(result) {
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                                throw UnsupportedOperationException(
+                                    "Saving to Downloads needs Android 10 or later; use Share instead"
+                                )
+                            }
+                            saveToDownloads(name, mime, bytes)
+                        }
+                    }
+
+                    else -> result.notImplemented()
+                }
+            }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
@@ -117,5 +164,54 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    // Runs `work` on its own thread and reports back on the main thread, where
+    // Flutter expects the result
+    private fun inBackground(result: MethodChannel.Result, work: () -> Any?) {
+        val main = Handler(Looper.getMainLooper())
+        Thread {
+            try {
+                val value = work()
+                main.post { result.success(value) }
+            } catch (e: Exception) {
+                main.post { result.error("FAILED", e.message ?: e.toString(), null) }
+            }
+        }.start()
+    }
+
+    // MediaStore lets an app add files to Downloads without any storage
+    // permission (Android 10+). The file stays hidden until it is complete.
+    @TargetApi(Build.VERSION_CODES.Q)
+    private fun saveToDownloads(name: String, mime: String, bytes: ByteArray): String {
+        val folder = Environment.DIRECTORY_DOWNLOADS + "/SignalScout"
+        val resolver = applicationContext.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("Could not create $name in Downloads")
+        try {
+            val stream = resolver.openOutputStream(uri)
+                ?: throw IllegalStateException("Could not write $name")
+            stream.use { it.write(bytes) }
+            resolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null,
+                null,
+            )
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            throw e
+        }
+        // Android adds " (1)" and so on when the name is taken
+        val saved = resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+            ?: name
+        return "$folder/$saved"
     }
 }

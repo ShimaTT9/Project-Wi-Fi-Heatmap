@@ -2,6 +2,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'geotag.dart';
 import 'heatmap.dart';
 import 'wifi_link.dart';
 
@@ -92,53 +93,84 @@ String formatTimestamp(DateTime t) =>
 String fileTimestamp(DateTime t) =>
     '${t.year}${_two(t.month)}${_two(t.day)}_${_two(t.hour)}${_two(t.minute)}${_two(t.second)}';
 
-// ── CSV export ───────────────────────────────────────────────────────────────
-// One row per measured point: position in metres once the scale is set,
-// otherwise the lettered grid cell plus % across / down the plan; then the
-// signal and the access point it came from. Unknown values are left empty.
+/// Where a survey was made: the most accurate location fix among its points,
+/// and whether any point's location came from a mock-location app.
+({GeoFix? fix, bool mocked}) surveyLocation(List<SignalPoint> points) => (
+      fix: bestFix(points.map((p) => p.geo)),
+      mocked: points.any((p) => p.geo?.mocked ?? false),
+    );
 
-String signalCsv(List<SignalPoint> points, double aspect, {double? widthMeters}) {
-  final w = widthMeters != null && widthMeters > 0 ? widthMeters : null;
-  final out = StringBuffer(w != null ? 'no,x_m,y_m,' : 'no,cell,x_pct,y_pct,')
-    ..write('rssi_dbm,rssi_min,rssi_max,readings,quality,'
-        'ssid,bssid,band_ghz,channel,link_mbps,time\n');
-  for (var i = 0; i < points.length; i++) {
-    final p = points[i];
-    final f = p.frequencyMhz;
-    out
-      ..writeAll([
-        i + 1,
-        if (w != null) ...[
-          (p.x * w).toStringAsFixed(2),
-          (p.y * w * aspect).toStringAsFixed(2),
-        ] else ...[
-          gridCellLabel(Offset(p.x, p.y), aspect),
-          (p.x * 100).toStringAsFixed(1),
-          (p.y * 100).toStringAsFixed(1),
-        ],
-        _csvNumber(p.rssi),
-        p.rssiMin ?? '',
-        p.rssiMax ?? '',
-        p.readings,
-        rssiQuality(p.rssi),
-        _csvText(p.ssid),
-        p.bssid ?? '',
-        f == null ? '' : wifiBandGhz(f) ?? '',
-        f == null ? '' : wifiChannel(f) ?? '',
-        p.linkMbps ?? '',
-        p.time == null ? '' : formatTimestamp(p.time!),
-      ], ',')
-      ..write('\n');
-  }
-  return out.toString();
+// e.g. "GPS: 7.893612, 98.352249 ±12 m"
+String surveyLocationLabel(({GeoFix? fix, bool mocked}) where) {
+  final fix = where.fix;
+  if (fix == null) return 'GPS: unavailable';
+  return 'GPS: ${fix.label}${where.mocked ? ' (may be simulated)' : ''}';
 }
 
+// ── Measurement table (CSV and PDF) ──────────────────────────────────────────
+// One row per measured point: position in metres once the scale is set,
+// otherwise the lettered grid cell plus % across / down the plan; then the
+// signal, the access point it came from and where the phone was. Unknown
+// values are left empty.
+
+/// The header row, then one row per point.
+List<List<String>> signalTable(List<SignalPoint> points, double aspect, {double? widthMeters}) {
+  final w = widthMeters != null && widthMeters > 0 ? widthMeters : null;
+  return [
+    [
+      'no',
+      if (w != null) ...['x_m', 'y_m'] else ...['cell', 'x_pct', 'y_pct'],
+      'rssi_dbm', 'rssi_min', 'rssi_max', 'readings', 'quality',
+      'ssid', 'bssid', 'band_ghz', 'channel', 'link_mbps', 'time',
+      'lat', 'lon', 'gps_accuracy_m', 'gps_mock',
+    ],
+    for (var i = 0; i < points.length; i++) _tableRow(i + 1, points[i], aspect, w),
+  ];
+}
+
+List<String> _tableRow(int no, SignalPoint p, double aspect, double? w) {
+  final f = p.frequencyMhz;
+  final g = p.geo;
+  return [
+    '$no',
+    if (w != null) ...[
+      (p.x * w).toStringAsFixed(2),
+      (p.y * w * aspect).toStringAsFixed(2),
+    ] else ...[
+      gridCellLabel(Offset(p.x, p.y), aspect),
+      (p.x * 100).toStringAsFixed(1),
+      (p.y * 100).toStringAsFixed(1),
+    ],
+    _number(p.rssi),
+    '${p.rssiMin ?? ''}',
+    '${p.rssiMax ?? ''}',
+    '${p.readings}',
+    rssiQuality(p.rssi),
+    p.ssid ?? '',
+    p.bssid ?? '',
+    f == null ? '' : wifiBandGhz(f) ?? '',
+    f == null ? '' : '${wifiChannel(f) ?? ''}',
+    '${p.linkMbps ?? ''}',
+    p.time == null ? '' : formatTimestamp(p.time!),
+    if (g == null) ...['', '', '', ''] else ...[
+      g.latitude.toStringAsFixed(6),
+      g.longitude.toStringAsFixed(6),
+      g.accuracyM.toStringAsFixed(1),
+      '${g.mocked}',
+    ],
+  ];
+}
+
+String signalCsv(List<SignalPoint> points, double aspect, {double? widthMeters}) => [
+      for (final row in signalTable(points, aspect, widthMeters: widthMeters))
+        '${row.map(_csvText).join(',')}\n',
+    ].join();
+
 // Medians can end in .5; whole numbers are written without decimals
-String _csvNumber(double v) => v == v.roundToDouble() ? '${v.toInt()}' : v.toStringAsFixed(1);
+String _number(double v) => v == v.roundToDouble() ? '${v.toInt()}' : v.toStringAsFixed(1);
 
 // Quotes text that contains a comma, quote or line break (RFC 4180)
-String _csvText(String? s) {
-  if (s == null) return '';
+String _csvText(String s) {
   if (!s.contains(RegExp(r'[",\r\n]'))) return s;
   return '"${s.replaceAll('"', '""')}"';
 }
@@ -187,6 +219,10 @@ Future<Uint8List> renderMapReport({
     widthMeters != null ? 'Floor width: ${widthMeters.toStringAsFixed(1)} m' : 'Scale not set',
   ].join('  ·  ');
   y += 2 + _text(canvas, info, Offset(_pad, y + 2), size: 11, color: grey, maxWidth: _contentWidth);
+  final where = surveyLocation(points);
+  y += 2 +
+      _text(canvas, surveyLocationLabel(where), Offset(_pad, y + 2),
+          size: 11, color: where.mocked ? Colors.orange.shade900 : grey, maxWidth: _contentWidth);
   y += 10;
 
   // Map, same layer order as the app

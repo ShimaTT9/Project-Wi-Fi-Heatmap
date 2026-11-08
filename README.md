@@ -39,6 +39,18 @@ It was developed as the senior project *Wireless Signal Strength Mapping and Dea
 - Average, strongest and weakest RSSI, and the share of the floor area in each quality band (in m² once the scale is set).
 - Save a PNG report (floor plan, heatmap, legend and summary) to the gallery, or share it.
 - Share every measurement as a CSV file (see [CSV format](#csv-format)).
+- **More** menu: save the report as a JPG to the gallery, the CSV or a PDF report (report image plus a table of every point) to `Download/SignalScout`, or all of them in one ZIP.
+- **Geotagged exports:** every point stores the phone's location, and every exported file carries the survey location:
+
+  | File | Where the location is |
+  | ---- | --------------------- |
+  | JPG  | EXIF GPS tags, so Google Photos shows the report on a map |
+  | PNG  | Printed in the header, and EXIF in an `eXIf` chunk, which Google Photos also reads |
+  | CSV  | `lat`, `lon`, `gps_accuracy_m` and `gps_mock` for each point |
+  | PDF  | Printed on the table pages, and in the document's subject and keywords |
+  | ZIP  | All of the above, plus the location in the ZIP comment |
+
+  The survey location is the most accurate fix among the points. Locations from a mock-location app are flagged as possibly simulated.
 
 ## Requirements
 
@@ -69,7 +81,7 @@ flutter build apk --release
 
 Release builds are currently signed with the debug key. Set up a release signing key before publishing to an app store.
 
-On first launch, allow the location permission and keep Location turned on. Android returns scan results, SSID and BSSID only to apps with location access, even though SignalScout does not use GPS.
+On first launch, allow the location permission and keep Location turned on. Android returns scan results, SSID and BSSID only to apps with location access, and the Mapper and Tracker use the location to geotag the exports. The **GPS** chip above the plan shows whether new points get a location; tap it to turn Location on or grant the permission.
 
 ## Using the app
 
@@ -92,11 +104,11 @@ On first launch, allow the location permission and keep Location turned on. Andr
 
 | Permission                                                       | Purpose                                                                             |
 | ---------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`             | Required by Android to read scan results, SSID and BSSID. The app does not use GPS. |
+| `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`             | Required by Android to read scan results, SSID and BSSID; also geotags the exports. Used only while the app is open. |
 | `ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`                     | Read the connected link and request Wi-Fi scans                                     |
 | `NEARBY_WIFI_DEVICES` (Android 13+, `neverForLocation`)      | Wi-Fi scanning on Android 13 and later                                              |
 | `INTERNET`, `ACCESS_NETWORK_STATE`, `CHANGE_NETWORK_STATE` | Speed test and network state                                                        |
-| `WRITE_EXTERNAL_STORAGE` (Android 10 and earlier only)         | Save exported reports to the gallery                                                |
+| `WRITE_EXTERNAL_STORAGE` (Android 10 and earlier only)         | Save exported reports to the gallery. Files go to Downloads without any permission. |
 
 The accelerometer, gyroscope and compass need no permission.
 
@@ -115,19 +127,23 @@ flowchart LR
     MCS["mcs.dart<br/>MCS estimator"]
     Heat["heatmap.dart<br/>IDW heatmap"]
     Step["step_detector.dart<br/>step detection"]
-    Report["map_report.dart<br/>summary, CSV, PNG"]
+    Geo["geotag.dart<br/>location, EXIF"]
+    Report["map_report.dart, pdf_report.dart<br/>summary, CSV, PNG, PDF"]
   end
   subgraph Platform
-    Native["MainActivity.kt<br/>WifiManager"]
+    Native["MainActivity.kt<br/>WifiManager, JPEG, Downloads"]
     Scan[wifi_scan]
     Sensors["sensors_plus<br/>flutter_compass"]
+    Loc["geolocator<br/>fused location"]
     CF["Cloudflare<br/>speed test"]
   end
   Scanner --> Link & MCS & Scan & Native
   Speed --> CF
-  Mapper --> Link & Heat & Report
-  Tracker --> Link & Heat & Step & Report & Sensors
+  Mapper --> Link & Heat & Geo & Report
+  Tracker --> Link & Heat & Step & Geo & Report & Sensors
   Link --> Native
+  Geo --> Loc
+  Report --> Native
 ```
 
 **Reading the connected link.** One native call (`getLinkInfo` in `MainActivity.kt`) returns RSSI, link speed, frequency, SSID, BSSID and the negotiated Wi-Fi standard from `WifiManager`, so all values describe the same moment. `getScanDetails` adds per-AP values that no Flutter package exposes: BSS Load channel utilization and the raw Wi-Fi standard and channel width codes.
@@ -165,6 +181,9 @@ One row per measurement. The position columns depend on whether the floor-plan s
 | `band_ghz`, `channel`      | Band (2.4, 5 or 6) and channel number                                              |
 | `link_mbps`                  | Link speed reported by Android                                                     |
 | `time`                       | When the point was measured                                                        |
+| `lat`, `lon`                 | Phone location in degrees (WGS 84), from the fused location provider              |
+| `gps_accuracy_m`             | Location accuracy in metres (68% confidence radius)                                |
+| `gps_mock`                   | `true` when a mock-location app supplied the location                              |
 
 ## Project structure
 
@@ -181,10 +200,14 @@ lib/
 ├── heatmap.dart            IDW, colour scale, grid, probe and legend
 ├── step_detector.dart      Step detection from the accelerometer and gyroscope
 ├── stats.dart              Median, trimmed mean and jitter
-├── map_report.dart         Summary, CSV and PNG report
-└── summary_sheet.dart      Summary sheet with save and share
+├── geotag.dart             Location fixes, GPS chip, EXIF for JPG and PNG
+├── map_report.dart         Summary, measurement table, CSV and PNG report
+├── pdf_report.dart         PDF report
+├── export_files.dart       JPEG encoding, saving to Downloads, ZIP
+└── summary_sheet.dart      Summary sheet with save, share and the More menu
 android/app/src/main/kotlin/com/example/my_first_app/MainActivity.kt
-                            Native WifiManager access over a MethodChannel
+                            Native WifiManager access, JPEG encoding and
+                            saving to Downloads over two MethodChannels
 test/                       Unit tests
 ```
 
@@ -197,7 +220,7 @@ flutter analyze
 flutter test
 ```
 
-59 unit tests cover the MCS estimator, step detection, spot measurement, link parsing and the channel plan, statistics, the summary, CSV export and PNG rendering. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
+77 unit tests cover the MCS estimator, step detection, spot measurement, link parsing and the channel plan, statistics, the summary, CSV export, PNG rendering, the EXIF GPS tags (read back with an independent parser), the PDF report and the ZIP. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
 
 ## Known limitations
 
@@ -209,10 +232,12 @@ flutter test
 - Android stops sending sensor data to apps in the background, so the Tracker stops counting steps if the screen turns off.
 - IDW does not model walls. Switch the heatmap off to see only the measured points.
 - Measurements stay in memory until exported; closing the app discards them.
+- Indoors the location comes mostly from Wi-Fi and cell towers. In testing it was accurate to ±6–10 m, and the fixes from a walk around an 8 m room all fell within a 3.5 m square: enough to show which building a survey was made in, not where in the room. A rooted or modified phone can still fake it.
+- Saving files to Downloads needs Android 10 or later; on older versions use Share.
+- The PDF uses the built-in PDF fonts, so characters outside Latin-1, such as a Thai SSID, show as "?" in its table. The report image on the first page shows them correctly.
 
 ## Roadmap
 
-- Geotagged exports (EXIF GPS) and detection of mock locations
 - Heatmap filtered by access point, roaming markers and an access point table
 - In-app guide and explanations of each metric
 - Saving and reloading surveys

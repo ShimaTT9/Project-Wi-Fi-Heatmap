@@ -1,6 +1,7 @@
 import 'dart:math';
 import 'dart:ui' show Offset;
 import 'package:flutter/foundation.dart';
+import 'geotag.dart';
 import 'stats.dart';
 import 'wifi_link.dart';
 
@@ -23,6 +24,9 @@ class SignalPoint {
   final int? rssiMin;
   final int? rssiMax;
 
+  // Where the phone was, from the location service; null when unknown
+  final GeoFix? geo;
+
   const SignalPoint(
     this.x,
     this.y,
@@ -35,6 +39,7 @@ class SignalPoint {
     this.readings = 1,
     this.rssiMin,
     this.rssiMax,
+    this.geo,
   });
 
   /// A point from the readings taken at one spot: their median RSSI and the
@@ -45,6 +50,7 @@ class SignalPoint {
     double y,
     List<LinkSample> samples, {
     DateTime? time,
+    GeoFix? geo,
   }) {
     final last = samples.last;
     final values = [for (final s in samples) if (s.bssid == last.bssid) s.rssi];
@@ -60,6 +66,7 @@ class SignalPoint {
       readings: values.length,
       rssiMin: values.reduce(min),
       rssiMax: values.reduce(max),
+      geo: geo,
     );
   }
 
@@ -76,11 +83,12 @@ class SignalPoint {
       other.linkMbps == linkMbps &&
       other.readings == readings &&
       other.rssiMin == rssiMin &&
-      other.rssiMax == rssiMax;
+      other.rssiMax == rssiMax &&
+      other.geo == geo;
 
   @override
   int get hashCode => Object.hash(
-      x, y, rssi, time, ssid, bssid, frequencyMhz, linkMbps, readings, rssiMin, rssiMax);
+      x, y, rssi, time, ssid, bssid, frequencyMhz, linkMbps, readings, rssiMin, rssiMax, geo);
 }
 
 /// Collects readings at the spot the user tapped in the Mapper.
@@ -117,6 +125,6 @@ class SpotMeasurement {
     return reading.time.difference(_freshAt!) >= collect;
   }
 
-  SignalPoint toPoint() =>
-      SignalPoint.fromReadings(position.dx, position.dy, _readings, time: start);
+  SignalPoint toPoint({GeoFix? geo}) =>
+      SignalPoint.fromReadings(position.dx, position.dy, _readings, time: start, geo: geo);
 }

@@ -1,6 +1,7 @@
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:my_first_app/geotag.dart';
 import 'package:my_first_app/heatmap.dart';
 import 'package:my_first_app/map_report.dart';
 
@@ -100,9 +101,9 @@ void main() {
       ], 0.5, widthMeters: 20);
       expect(csv.split('\n'), [
         'no,x_m,y_m,rssi_dbm,rssi_min,rssi_max,readings,quality,'
-            'ssid,bssid,band_ghz,channel,link_mbps,time',
+            'ssid,bssid,band_ghz,channel,link_mbps,time,lat,lon,gps_accuracy_m,gps_mock',
         '1,5.00,5.00,-61.5,-64,-60,6,Good,'
-            'PSU WiFi (802.1x),94:64:24:c8:6a:20,5,36,866,2026-09-28 14:05:09',
+            'PSU WiFi (802.1x),94:64:24:c8:6a:20,5,36,866,2026-09-28 14:05:09,,,,',
         '',
       ]);
     });
@@ -111,10 +112,22 @@ void main() {
       final csv = signalCsv(const [SignalPoint(0.15, 0.25, -80)], 1);
       expect(csv.split('\n'), [
         'no,cell,x_pct,y_pct,rssi_dbm,rssi_min,rssi_max,readings,quality,'
-            'ssid,bssid,band_ghz,channel,link_mbps,time',
-        '1,B3,15.0,25.0,-80,,,1,Dead zone,,,,,,',
+            'ssid,bssid,band_ghz,channel,link_mbps,time,lat,lon,gps_accuracy_m,gps_mock',
+        '1,B3,15.0,25.0,-80,,,1,Dead zone,,,,,,,,,,',
         '',
       ]);
+    });
+
+    test('each point carries the location it was measured at', () {
+      final csv = signalCsv([
+        SignalPoint(0.5, 0.5, -50,
+            geo: GeoFix(latitude: 7.8936123, longitude: 98.3522494, accuracyM: 12.34, time: t)),
+        SignalPoint(0.5, 0.5, -50,
+            geo: GeoFix(latitude: -33.8688, longitude: 151.2093, accuracyM: 5, time: t, mocked: true)),
+      ], 1);
+      final rows = csv.split('\n');
+      expect(rows[1], endsWith(',7.893612,98.352249,12.3,false'));
+      expect(rows[2], endsWith(',-33.868800,151.209300,5.0,true'));
     });
 
     test('SSIDs with commas or quotes are quoted', () {
@@ -125,6 +138,44 @@ void main() {
       final rows = csv.split('\n');
       expect(rows[1], contains(',"Cafe, 2nd floor",'));
       expect(rows[2], contains(',"My ""home""",'));
+    });
+  });
+
+  group('surveyLocation', () {
+    final t = DateTime.utc(2026, 11, 8, 3);
+    GeoFix fix(double accuracy, {bool mocked = false, int minute = 0}) => GeoFix(
+          latitude: 7.89,
+          longitude: 98.35,
+          accuracyM: accuracy,
+          time: t.add(Duration(minutes: minute)),
+          mocked: mocked,
+        );
+
+    test('the most accurate fix stands for the survey', () {
+      final where = surveyLocation([
+        SignalPoint(0.1, 0.1, -50, geo: fix(30)),
+        SignalPoint(0.2, 0.2, -50, geo: fix(8)),
+        const SignalPoint(0.3, 0.3, -50),
+        SignalPoint(0.4, 0.4, -50, geo: fix(8, minute: 1)), // as accurate, but later
+      ]);
+      expect(where.fix, fix(8, minute: 1));
+      expect(where.mocked, isFalse);
+      expect(surveyLocationLabel(where), 'GPS: 7.890000, 98.350000 ±8 m');
+    });
+
+    test('one mocked point marks the whole survey', () {
+      final where = surveyLocation([
+        SignalPoint(0.1, 0.1, -50, geo: fix(5)),
+        SignalPoint(0.2, 0.2, -50, geo: fix(40, mocked: true)),
+      ]);
+      expect(where.mocked, isTrue);
+      expect(surveyLocationLabel(where), endsWith('(may be simulated)'));
+    });
+
+    test('no fixes, no location', () {
+      final where = surveyLocation(const [SignalPoint(0.1, 0.1, -50)]);
+      expect(where.fix, isNull);
+      expect(surveyLocationLabel(where), 'GPS: unavailable');
     });
   });
 

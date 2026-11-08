@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:flutter_compass/flutter_compass.dart';
 import 'package:sensors_plus/sensors_plus.dart';
+import 'geotag.dart';
 import 'heatmap.dart';
 import 'step_detector.dart';
 import 'summary_sheet.dart';
@@ -49,6 +50,10 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   StreamSubscription<CompassEvent>? _compassSub;
   StreamSubscription<AccelerometerEvent>? _accelSub;
   StreamSubscription<GyroscopeEvent>? _gyroSub;
+  // While another tab is shown, the chip isn't visible and needn't redraw
+  late final GeoTracker _geo = GeoTracker(() {
+    if (mounted && widget.active) setState(() {});
+  });
 
   @override
   void initState() {
@@ -68,22 +73,25 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     _compassSub?.cancel();
     _accelSub?.cancel();
     _gyroSub?.cancel();
+    _geo.stop();
     super.dispose();
   }
 
-  // Compass and RSSI run while the tab is visible, and keep running during a
-  // walk even if the user switches to another tab
+  // Compass, RSSI and location run while the tab is visible, and keep running
+  // during a walk even if the user switches to another tab
   void _updateSensors() {
     final needed = widget.active || _tracking;
     if (needed && _pollTimer == null) {
       _poll();
       _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) => _poll());
       _compassSub = FlutterCompass.events?.listen(_onCompass);
+      _geo.start();
     } else if (!needed && _pollTimer != null) {
       _pollTimer?.cancel();
       _pollTimer = null;
       _compassSub?.cancel();
       _compassSub = null;
+      _geo.stop();
     }
   }
 
@@ -260,7 +268,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       _currentPos = newPos;
       _path.add(newPos);
       if (link != null) {
-        _points.add(SignalPoint.fromReadings(newPos.dx, newPos.dy, [link], time: DateTime.now()));
+        _points.add(SignalPoint.fromReadings(newPos.dx, newPos.dy, [link],
+            time: DateTime.now(), geo: _geo.current));
         _pointPathIndex.add(_path.length - 1);
       }
     });
@@ -469,6 +478,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
               label: Text(_headingOffsetDeg != null ? 'Heading set' : 'Calibrate Heading'),
               onPressed: _calibrateHeading,
             ),
+            GpsChip(geo: _geo),
           ],
         ),
       );
