@@ -28,18 +28,22 @@ It was developed as the senior project *Wireless Signal Strength Mapping and Dea
 - **Tap to measure:** the app waits for a fresh RSSI reading, collects readings for 3 s and stores their median together with the access point they came from.
 - Smooth IDW heatmap on a continuous −30 to −90 dBm scale, switchable heatmap and grid layers, and a long-press probe that shows the interpolated value at any spot.
 - An alert when the phone roams to another access point; a point never mixes readings from two access points.
+- **Access points:** once the points come from two or more APs, an AP chip above the map shows one AP's points and heatmap at a time. Arrow badges mark the points where the phone switched to another AP.
 
 ### Wi-Fi Tracker
 
 - Records RSSI automatically while you walk, without GPS: step detection from the accelerometer and gyroscope, and the compass heading, move the position 0.75 m per step.
 - Walked path and heading arrow drawn on the plan. Tap your true position to correct drift; Undo removes the last point and the path walked to it.
+- The AP chip and the arrow badges work as in the Mapper.
 
 ### Summary and export
 
 - Average, strongest and weakest RSSI, and the share of the floor area in each quality band (in m² once the scale is set).
+- An access point table: band and channel, number of points, and average, best and worst RSSI for each AP, plus how many times the phone switched AP. The report image shows it in smaller type under the summary (up to 8 APs, with the floor plan at its usual size), and the PDF report lists every AP.
+- With one AP picked on the map, the summary and every export except the ZIP cover that AP's points; the access point table still lists every AP.
 - Save a PNG report (floor plan, heatmap, legend and summary) to the gallery, or share it.
 - Share every measurement as a CSV file (see [CSV format](#csv-format)).
-- **More** menu: save the report as a JPG to the gallery, the CSV or a PDF report (report image plus a table of every point) to `Download/SignalScout`, or all of them in one ZIP.
+- **More** menu: save the report as a JPG to the gallery, the CSV or a PDF report (report image plus tables of the access points and of every point) to `Download/SignalScout`, or everything in one ZIP. Whichever AP is picked, the ZIP holds the PNG, CSV and PDF for every AP together. With two or more APs those files end in `_all_aps`, and the ZIP adds a PNG and PDF for each AP on its own (`…_ap1_c8-6a-20`, `…_ap2_…`), numbered in the order of the access point table. The JPG is left out of the ZIP, as it is the same picture as the PNG.
 - **Geotagged exports:** every point stores the phone's location, and every exported file carries the survey location:
 
   | File | Where the location is |
@@ -48,7 +52,7 @@ It was developed as the senior project *Wireless Signal Strength Mapping and Dea
   | PNG  | Printed in the header, and EXIF in an `eXIf` chunk, which Google Photos also reads |
   | CSV  | `lat`, `lon`, `gps_accuracy_m` and `gps_mock` for each point |
   | PDF  | Printed on the table pages, and in the document's subject and keywords |
-  | ZIP  | All of the above, plus the location in the ZIP comment |
+  | ZIP  | The PNG, CSV and PDF inside, plus the location in the ZIP comment |
 
   The survey location is the most accurate fix among the points. Locations from a mock-location app are flagged as possibly simulated.
 
@@ -198,6 +202,7 @@ lib/
 ├── track_mapper_page.dart  Wi-Fi Tracker (walk with PDR)
 ├── wifi_link.dart          Connected-link reader, channel and band helpers
 ├── signal_point.dart       Measurement model and spot measurement
+├── access_points.dart      Per-AP summary, roaming points and the AP filter
 ├── mcs.dart                MCS estimator (802.11 rate formula)
 ├── heatmap.dart            IDW, colour scale, grid, probe and legend
 ├── scale_tool.dart         Floor plan scale from two points or the plan's width
@@ -223,7 +228,7 @@ flutter analyze
 flutter test
 ```
 
-93 unit tests cover the MCS estimator, step detection, the floor plan scale, spot measurement, link parsing and the channel plan, statistics, the summary, CSV export, PNG rendering, the EXIF GPS tags (read back with an independent parser), the PDF report and the ZIP. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
+106 unit tests cover the MCS estimator, step detection, the floor plan scale, spot measurement, the access point table and roaming, link parsing and the channel plan, statistics, the summary, CSV export, PNG rendering, the EXIF GPS tags (read back with an independent parser), the PDF report and the ZIP. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
 
 ## Known limitations
 
@@ -241,7 +246,6 @@ flutter test
 
 ## Roadmap
 
-- Heatmap filtered by access point, roaming markers and an access point table
 - In-app guide and explanations of each metric
 - Saving and reloading surveys
 - More map layers, such as link speed and access point coverage

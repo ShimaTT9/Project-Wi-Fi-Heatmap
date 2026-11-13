@@ -7,6 +7,7 @@ import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:image_picker/image_picker.dart';
 import 'package:flutter_compass/flutter_compass.dart';
 import 'package:sensors_plus/sensors_plus.dart';
+import 'access_points.dart';
 import 'geotag.dart';
 import 'heatmap.dart';
 import 'scale_tool.dart';
@@ -36,6 +37,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   // Indoor PDR (pedestrian dead reckoning) tracking state
   double? _floorWidthMeters;
   TwoPointScale? _scalePick; // set while the scale's two points are placed
+  String? _apFilter; // BSSID whose points the map shows; null shows every AP
   final double _strideMeters = 0.75;
   bool _settingStart = false;
   bool _tracking = false;
@@ -159,8 +161,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       _headingOffsetDeg = null;
       _settingStart = false;
       _scalePick = null;
+      _apFilter = null;
     });
   }
+
+  // The AP filter, unless no point is left from that AP
+  String? get _shownAp => _points.any((p) => p.bssid == _apFilter) ? _apFilter : null;
 
   void _snack(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
@@ -386,6 +392,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
         floorPlan: _imageBytes!,
         imageSize: _imageSize!,
         points: _points,
+        apFilter: _shownAp,
         widthMeters: _floorWidthMeters,
         path: _path,
         showGrid: _showGrid,
@@ -476,6 +483,11 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
               showHeatmap: _showHeatmap,
               onGridChanged: (v) => setState(() => _showGrid = v),
               onHeatmapChanged: (v) => setState(() => _showHeatmap = v),
+              leading: ApFilterChip(
+                points: _points,
+                selected: _shownAp,
+                onSelected: (bssid) => setState(() => _apFilter = bssid),
+              ),
             ),
 
           // ── Floor plan + heatmap ──────────────────────────────────────
@@ -578,6 +590,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
 
   Widget _buildMapView() {
     final aspect = _imageSize!.width / _imageSize!.height;
+    final shownAp = _shownAp;
+    final shown = pointsOfAp(_points, shownAp);
+    final roams = [
+      for (final i in roamIndexes(_points))
+        if (shownAp == null || _points[i].bssid == shownAp) _points[i],
+    ];
     return SingleChildScrollView(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -624,12 +642,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                       child: Image.memory(_imageBytes!, fit: BoxFit.fill),
                     ),
                     // FR-12 + FR-13: smooth IDW heatmap overlay
-                    if (_showHeatmap && _points.isNotEmpty)
+                    if (_showHeatmap && shown.isNotEmpty)
                       Positioned.fill(
                         child: RepaintBoundary(
                           child: Opacity(
                             opacity: kHeatmapOpacity,
-                            child: CustomPaint(painter: HeatmapPainter(_points)),
+                            child: CustomPaint(painter: HeatmapPainter(shown)),
                           ),
                         ),
                       ),
@@ -642,7 +660,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                         ),
                       ),
                     // Recorded signal points
-                    for (final p in _points)
+                    for (final p in shown)
                       Positioned(
                         left: p.x * size.width - 7,
                         top: p.y * size.height - 7,
@@ -659,6 +677,9 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                           ),
                         ),
                       ),
+                    // Where the phone switched to another AP
+                    for (final p in roams)
+                      RoamMarker(at: Offset(p.x * size.width, p.y * size.height)),
                     // Walked path (PDR trail)
                     if (_path.length > 1)
                       Positioned.fill(
@@ -694,7 +715,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                       ScaleLoupe(image: _imageBytes!, focus: dragged, size: size),
                     if (_probe != null)
                       SignalProbe(
-                        points: _points,
+                        points: shown,
                         rel: _probe!,
                         size: size,
                         widthMeters: _floorWidthMeters,

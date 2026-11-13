@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:image_picker/image_picker.dart';
+import 'access_points.dart';
 import 'geotag.dart';
 import 'heatmap.dart';
 import 'scale_tool.dart';
@@ -30,6 +31,7 @@ class _MapperPageState extends State<MapperPage> {
   Offset? _probe; // long-press inspection point, relative 0–1 coords
   double? _floorWidthMeters;
   TwoPointScale? _scalePick; // set while the scale's two points are placed
+  String? _apFilter; // BSSID whose points the map shows; null shows every AP
 
   final LinkSampler _sampler = LinkSampler();
   Timer? _pollTimer;
@@ -138,8 +140,12 @@ class _MapperPageState extends State<MapperPage> {
       _measuring = null;
       _floorWidthMeters = null;
       _scalePick = null;
+      _apFilter = null;
     });
   }
+
+  // The AP filter, unless no point is left from that AP
+  String? get _shownAp => _points.any((p) => p.bssid == _apFilter) ? _apFilter : null;
 
   Future<void> _setScale() async {
     final method = await askScaleMethod(context, _floorWidthMeters);
@@ -225,6 +231,7 @@ class _MapperPageState extends State<MapperPage> {
         floorPlan: _imageBytes!,
         imageSize: _imageSize!,
         points: _points,
+        apFilter: _shownAp,
         widthMeters: _floorWidthMeters,
         showGrid: _showGrid,
         showHeatmap: _showHeatmap,
@@ -345,6 +352,11 @@ class _MapperPageState extends State<MapperPage> {
               showHeatmap: _showHeatmap,
               onGridChanged: (v) => setState(() => _showGrid = v),
               onHeatmapChanged: (v) => setState(() => _showHeatmap = v),
+              leading: ApFilterChip(
+                points: _points,
+                selected: _shownAp,
+                onSelected: (bssid) => setState(() => _apFilter = bssid),
+              ),
             ),
 
           // ── Floor plan + heatmap ──────────────────────────────────────
@@ -389,6 +401,12 @@ class _MapperPageState extends State<MapperPage> {
   Widget _buildMapView() {
     final aspect = _imageSize!.width / _imageSize!.height;
     final measuring = _measuring;
+    final shownAp = _shownAp;
+    final shown = pointsOfAp(_points, shownAp);
+    final roams = [
+      for (final i in roamIndexes(_points))
+        if (shownAp == null || _points[i].bssid == shownAp) _points[i],
+    ];
     return SingleChildScrollView(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -435,12 +453,12 @@ class _MapperPageState extends State<MapperPage> {
                       child: Image.memory(_imageBytes!, fit: BoxFit.fill),
                     ),
                     // FR-12 + FR-13: smooth IDW heatmap overlay
-                    if (_showHeatmap && _points.isNotEmpty)
+                    if (_showHeatmap && shown.isNotEmpty)
                       Positioned.fill(
                         child: RepaintBoundary(
                           child: Opacity(
                             opacity: kHeatmapOpacity,
-                            child: CustomPaint(painter: HeatmapPainter(_points)),
+                            child: CustomPaint(painter: HeatmapPainter(shown)),
                           ),
                         ),
                       ),
@@ -453,7 +471,7 @@ class _MapperPageState extends State<MapperPage> {
                         ),
                       ),
                     // Tap markers
-                    for (final p in _points)
+                    for (final p in shown)
                       Positioned(
                         left: p.x * size.width - 7,
                         top: p.y * size.height - 7,
@@ -470,6 +488,9 @@ class _MapperPageState extends State<MapperPage> {
                           ),
                         ),
                       ),
+                    // Where the phone switched to another AP
+                    for (final p in roams)
+                      RoamMarker(at: Offset(p.x * size.width, p.y * size.height)),
                     // Spot being measured
                     if (measuring != null)
                       Positioned(
@@ -495,7 +516,7 @@ class _MapperPageState extends State<MapperPage> {
                       ScaleLoupe(image: _imageBytes!, focus: dragged, size: size),
                     if (_probe != null)
                       SignalProbe(
-                        points: _points,
+                        points: shown,
                         rel: _probe!,
                         size: size,
                         widthMeters: _floorWidthMeters,

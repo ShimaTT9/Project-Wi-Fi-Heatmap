@@ -54,4 +54,22 @@ void main() {
     expect(ascii.decode(pdf.sublist(0, 5)), '%PDF-');
     expect(pdf.length, greaterThan(jpeg.length)); // the image is inside
   });
+
+  test('PDF report filtered to one AP still lists every AP', () async {
+    final jpeg = img.encodeJpg(img.Image(width: 60, height: 100));
+    final all = [
+      const SignalPoint(0.2, 0.2, -50, bssid: '94:64:24:c8:6a:20', frequencyMhz: 5220),
+      const SignalPoint(0.8, 0.8, -70, bssid: '94:64:24:c8:7b:31', frequencyMhz: 2437),
+    ];
+    final pdf = await renderPdfReport(
+      reportJpeg: jpeg,
+      points: [all.first],
+      allPoints: all,
+      apFilter: '94:64:24:c8:6a:20',
+      aspect: 1.2,
+      title: 'Wi-Fi Mapper',
+      createdAt: created,
+    );
+    expect(ascii.decode(pdf.sublist(0, 5)), '%PDF-');
+  });
 }

@@ -349,6 +349,7 @@ class MapLayerBar extends StatelessWidget {
   final bool showHeatmap;
   final ValueChanged<bool> onGridChanged;
   final ValueChanged<bool> onHeatmapChanged;
+  final Widget? leading; // on the left, such as the AP filter
 
   const MapLayerBar({
     super.key,
@@ -356,6 +357,7 @@ class MapLayerBar extends StatelessWidget {
     required this.showHeatmap,
     required this.onGridChanged,
     required this.onHeatmapChanged,
+    this.leading,
   });
 
   @override
@@ -363,8 +365,9 @@ class MapLayerBar extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.end,
         children: [
+          ?leading,
+          const Spacer(),
           FilterChip(
             avatar: const Icon(Icons.grid_on, size: 16),
             label: const Text('Grid'),

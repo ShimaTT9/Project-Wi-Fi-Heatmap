@@ -2,6 +2,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'access_points.dart';
 import 'geotag.dart';
 import 'heatmap.dart';
 import 'wifi_link.dart';
@@ -178,7 +179,10 @@ String _csvText(String s) {
 // ── PNG report ───────────────────────────────────────────────────────────────
 // Floor plan + heatmap + grid + points, with the legend and summary below.
 // Laid out at a phone-like width so grid and labels look as they do in the
-// app, then scaled up by `pixelRatio` for a sharp image.
+// app, then scaled up by `pixelRatio` for a sharp image. With `apFilter`, the
+// points are that AP's only; `roamMarks` (relative 0–1 coords) are the points
+// where the phone switched to another AP, and `accessPoints` the table of
+// every AP in the survey, drawn small under the summary.
 
 const _reportWidth = 480.0;
 const _pad = 16.0;
@@ -188,6 +192,10 @@ Future<Uint8List> renderMapReport({
   required Uint8List floorPlan,
   required List<SignalPoint> points,
   required String title,
+  String? apFilter,
+  List<Offset> roamMarks = const [],
+  List<ApStats> accessPoints = const [],
+  int roamCount = 0,
   double? widthMeters,
   List<Offset> path = const [],
   bool showGrid = true,
@@ -215,7 +223,10 @@ Future<Uint8List> renderMapReport({
   final info = [
     formatTimestamp(createdAt ?? DateTime.now()),
     if (networkName != null) 'Network: $networkName',
-    if (apCount > 0) '$apCount AP${apCount == 1 ? '' : 's'}',
+    if (apFilter != null)
+      apLabel(apFilter)
+    else if (apCount > 0)
+      '$apCount AP${apCount == 1 ? '' : 's'}',
     widthMeters != null ? 'Floor width: ${widthMeters.toStringAsFixed(1)} m' : 'Scale not set',
   ].join('  ·  ');
   y += 2 + _text(canvas, info, Offset(_pad, y + 2), size: 11, color: grey, maxWidth: _contentWidth);
@@ -250,6 +261,9 @@ Future<Uint8List> renderMapReport({
   for (final p in points) {
     _marker(canvas, Offset(p.x * mapSize.width, p.y * mapSize.height), rssiColor(p.rssi));
   }
+  for (final r in roamMarks) {
+    _roamMark(canvas, Offset(r.dx * mapSize.width, r.dy * mapSize.height));
+  }
   canvas.restore();
   canvas.drawRect(
     Offset(_pad, y) & mapSize,
@@ -262,6 +276,9 @@ Future<Uint8List> renderMapReport({
   y = _legend(canvas, y, grey);
 
   if (summary != null) y = _summary(canvas, summary, y + 16, grey);
+  if (accessPoints.isNotEmpty) {
+    y = _accessPoints(canvas, accessPoints, roamCount, apFilter, y + 14, grey);
+  }
 
   final picture = recorder.endRecording();
   final image = await picture.toImage(
@@ -312,6 +329,35 @@ void _marker(Canvas canvas, Offset at, Color color) {
     )
     ..drawCircle(at, 7, Paint()..color = Colors.white)
     ..drawCircle(at, 5, Paint()..color = color);
+}
+
+// Same look as RoamMarker on screen: a badge at the upper right of the dot
+void _roamMark(Canvas canvas, Offset at) {
+  final c = at.translate(10, -10);
+  canvas
+    ..drawCircle(c, 8, Paint()..color = Colors.white)
+    ..drawCircle(
+        c,
+        7.25,
+        Paint()
+          ..color = kRoamColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5);
+  const icon = Icons.swap_horiz;
+  final tp = TextPainter(
+    text: TextSpan(
+      text: String.fromCharCode(icon.codePoint),
+      style: TextStyle(
+        fontSize: 11,
+        fontFamily: icon.fontFamily,
+        package: icon.fontPackage,
+        color: kRoamColor,
+      ),
+    ),
+    textDirection: TextDirection.ltr,
+  )..layout();
+  tp.paint(canvas, c - Offset(tp.width / 2, tp.height / 2));
+  tp.dispose();
 }
 
 double _legend(Canvas canvas, double y, Color grey) {
@@ -411,5 +457,69 @@ double _summary(Canvas canvas, SignalSummary s, double y, Color grey) {
     color: grey,
     maxWidth: _contentWidth,
   );
+  return y;
+}
+
+// More rows than this make the image long; the PDF lists every AP
+const _maxApRows = 8;
+
+// The access point table, in smaller type than the summary above it
+double _accessPoints(
+    Canvas canvas, List<ApStats> aps, int roams, String? apFilter, double y, Color grey) {
+  y += _text(canvas, 'Access points', Offset(_pad, y), size: 12, weight: FontWeight.w600);
+  y += 6;
+
+  const bandX = _pad + 118;
+  // Right edges of the number columns
+  const numberRight = [_pad + 300, _pad + 346, _pad + 394, _pad + _contentWidth];
+  const numberHeads = ['Pts', 'Avg', 'Best', 'Worst'];
+  double head(String text, double x, {double anchor = 0}) => _text(canvas, text, Offset(x, y),
+      size: 9, color: grey, weight: FontWeight.w600, anchor: anchor);
+  head('AP', _pad);
+  head('Band', bandX);
+  var headHeight = 0.0;
+  for (var i = 0; i < numberHeads.length; i++) {
+    headHeight = head(numberHeads[i], numberRight[i], anchor: 1);
+  }
+  y += headHeight + 3;
+
+  final rule = Paint()
+    ..color = Colors.grey.shade300
+    ..strokeWidth = 0.5;
+  for (final ap in aps.take(_maxApRows)) {
+    canvas.drawLine(Offset(_pad, y), Offset(_pad + _contentWidth, y), rule);
+    y += 3;
+    final weight = ap.bssid == apFilter ? FontWeight.bold : FontWeight.normal;
+    var height = _text(canvas, '…${shortBssid(ap.bssid)}', Offset(_pad, y), size: 10, weight: weight);
+    if (ap.ssid case final ssid?) {
+      height += _text(canvas, ssid, Offset(_pad, y + height),
+          size: 8, color: grey, maxWidth: bandX - _pad - 6);
+    }
+    _text(canvas, bandChannelLabel(ap.frequencyMhz) ?? '', Offset(bandX, y), size: 10, weight: weight);
+    final values = [
+      '${ap.points}',
+      '${ap.average.round()}',
+      '${ap.strongest.round()}',
+      '${ap.weakest.round()}',
+    ];
+    for (var i = 0; i < values.length; i++) {
+      _text(canvas, values[i], Offset(numberRight[i], y), size: 10, weight: weight, anchor: 1);
+    }
+    y += height + 3;
+  }
+
+  final more = aps.length - _maxApRows;
+  final note = [
+    'RSSI in dBm.',
+    if (more > 0) '$more more AP${more == 1 ? '' : 's'} in the PDF report.',
+    if (aps.length == 1)
+      'All points came from one AP.'
+    else
+      'The phone switched to another AP $roams time${roams == 1 ? '' : 's'}; '
+          'arrow badges on the map mark where.',
+    if (apFilter != null) 'This report covers ${apLabel(apFilter)} only.',
+  ].join(' ');
+  y += 2;
+  y += _text(canvas, note, Offset(_pad, y), size: 9, color: grey, maxWidth: _contentWidth);
   return y;
 }

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:share_plus/share_plus.dart';
+import 'access_points.dart';
 import 'export_files.dart';
 import 'geotag.dart';
 import 'heatmap.dart';
@@ -11,18 +12,22 @@ import 'pdf_report.dart';
 import 'wifi_link.dart';
 
 // Bottom sheet with the signal summary and the exports. Works on a snapshot,
-// so a walk still running in the Tracker doesn't change it.
+// so a walk still running in the Tracker doesn't change it. With [apFilter]
+// set, the summary and the exports cover that AP's points only; the AP table
+// always lists every AP.
 Future<void> showSignalSummary(
   BuildContext context, {
   required String title,
   required Uint8List floorPlan,
   required Size imageSize,
   required List<SignalPoint> points,
+  String? apFilter,
   double? widthMeters,
   List<Offset> path = const [],
   bool showGrid = true,
   bool showHeatmap = true,
 }) {
+  final all = List<SignalPoint>.unmodifiable(points);
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -31,7 +36,9 @@ Future<void> showSignalSummary(
       title: title,
       floorPlan: floorPlan,
       aspect: imageSize.height / imageSize.width,
-      points: List.unmodifiable(points),
+      points: List.unmodifiable(pointsOfAp(all, apFilter)),
+      allPoints: all,
+      apFilter: apFilter,
       widthMeters: widthMeters,
       path: List.unmodifiable(path),
       showGrid: showGrid,
@@ -44,7 +51,9 @@ class _SummarySheet extends StatefulWidget {
   final String title;
   final Uint8List floorPlan;
   final double aspect;
-  final List<SignalPoint> points;
+  final List<SignalPoint> points; // the points the summary covers
+  final List<SignalPoint> allPoints; // every point, for the AP table
+  final String? apFilter; // BSSID the points were filtered to
   final double? widthMeters;
   final List<Offset> path;
   final bool showGrid;
@@ -55,6 +64,8 @@ class _SummarySheet extends StatefulWidget {
     required this.floorPlan,
     required this.aspect,
     required this.points,
+    required this.allPoints,
+    required this.apFilter,
     required this.widthMeters,
     required this.path,
     required this.showGrid,
@@ -69,6 +80,8 @@ class _SummarySheetState extends State<_SummarySheet> {
   late final SignalSummary _summary =
       summarizeSignal(widget.points, widget.aspect, widthMeters: widget.widthMeters)!;
   late final _where = surveyLocation(widget.points);
+  late final _aps = accessPointStats(widget.allPoints);
+  late final _roams = roamIndexes(widget.allPoints);
   final DateTime _createdAt = DateTime.now();
   // The network the points were measured on; for points without that detail,
   // the network the phone is on now
@@ -76,10 +89,12 @@ class _SummarySheetState extends State<_SummarySheet> {
       ? Future.value(_summary.network)
       : LinkSampler().read().then((link) => link?.ssid);
   String? _network;
-  Uint8List? _png;
-  Uint8List? _jpg;
-  Uint8List? _pdf;
+  // Report files for one AP (null: every AP), each made once
+  final _pngs = <String?, Uint8List>{};
+  final _jpgs = <String?, Uint8List>{};
+  final _pdfs = <String?, Uint8List>{};
   bool _busy = false;
+  String? _progress;
   String? _status;
   bool _statusIsError = false;
 
@@ -95,18 +110,36 @@ class _SummarySheetState extends State<_SummarySheet> {
       'signalscout_${widget.title.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '_')}'
       '_${fileTimestamp(_createdAt)}';
 
-  // EXIF for both images: the app, the time and the survey location
-  Uint8List get _exif => exifTiff(
-        created: _createdAt,
-        description: 'SignalScout ${widget.title} report'
-            '${_where.mocked ? '; location may be simulated' : ''}',
-        location: _where.fix,
-      );
+  // The points of one AP, or every point when [ap] is null
+  List<SignalPoint> _pointsOf(String? ap) => pointsOfAp(widget.allPoints, ap);
 
-  Future<Uint8List> _reportPng() async => _png ??= pngWithExif(
+  // EXIF for the images: the app, the time and where those points were measured
+  Uint8List _exif(String? ap) {
+    final where = surveyLocation(_pointsOf(ap));
+    return exifTiff(
+      created: _createdAt,
+      description: 'SignalScout ${widget.title} report'
+          '${ap == null ? '' : ', AP $ap'}'
+          '${where.mocked ? '; location may be simulated' : ''}',
+      location: where.fix,
+    );
+  }
+
+  // Where the phone switched to another AP, among one AP's points
+  List<Offset> _roamMarks(String? ap) => [
+        for (final i in _roams)
+          if (ap == null || widget.allPoints[i].bssid == ap)
+            Offset(widget.allPoints[i].x, widget.allPoints[i].y),
+      ];
+
+  Future<Uint8List> _reportPng(String? ap) async => _pngs[ap] ??= pngWithExif(
         await renderMapReport(
           floorPlan: widget.floorPlan,
-          points: widget.points,
+          points: _pointsOf(ap),
+          apFilter: ap,
+          roamMarks: _roamMarks(ap),
+          accessPoints: _aps,
+          roamCount: _roams.length,
           title: widget.title,
           widthMeters: widget.widthMeters,
           path: widget.path,
@@ -115,15 +148,17 @@ class _SummarySheetState extends State<_SummarySheet> {
           network: await _networkFuture,
           createdAt: _createdAt,
         ),
-        _exif,
+        _exif(ap),
       );
 
-  Future<Uint8List> _reportJpg() async =>
-      _jpg ??= jpegWithExif(await pngToJpeg(await _reportPng()), _exif);
+  Future<Uint8List> _reportJpg(String? ap) async =>
+      _jpgs[ap] ??= jpegWithExif(await pngToJpeg(await _reportPng(ap)), _exif(ap));
 
-  Future<Uint8List> _reportPdf() async => _pdf ??= await renderPdfReport(
-        reportJpeg: await _reportJpg(),
-        points: widget.points,
+  Future<Uint8List> _reportPdf(String? ap) async => _pdfs[ap] ??= await renderPdfReport(
+        reportJpeg: await _reportJpg(ap),
+        points: _pointsOf(ap),
+        allPoints: widget.allPoints,
+        apFilter: ap,
         aspect: widget.aspect,
         title: widget.title,
         createdAt: _createdAt,
@@ -131,8 +166,12 @@ class _SummarySheetState extends State<_SummarySheet> {
         network: await _networkFuture,
       );
 
-  Uint8List _csv() =>
-      utf8.encode(signalCsv(widget.points, widget.aspect, widthMeters: widget.widthMeters));
+  Uint8List _csv(String? ap) =>
+      utf8.encode(signalCsv(_pointsOf(ap), widget.aspect, widthMeters: widget.widthMeters));
+
+  void _showProgress(String text) {
+    if (mounted) setState(() => _progress = text);
+  }
 
   void _setStatus(String message, {bool error = false}) {
     if (!mounted) return;
@@ -156,7 +195,12 @@ class _SummarySheetState extends State<_SummarySheet> {
     } catch (e) {
       _setStatus('Export failed: $e', error: true);
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _progress = null;
+        });
+      }
     }
   }
 
@@ -175,15 +219,29 @@ class _SummarySheetState extends State<_SummarySheet> {
         _setStatus('Saved to $path');
       });
 
+  // Everything, whatever AP is picked: the report for every AP together, then
+  // with two or more APs the report for each AP on its own. The image is PNG
+  // only, as the JPG would be the same picture.
   Future<void> _saveZip() => _saveFile('zip', 'application/zip', () async {
-        final fix = _where.fix;
+        final perAp = _aps.length > 1;
+        final all = perAp ? '${_fileName}_all_aps' : _fileName;
+        if (perAp) _showProgress('Report for all ${_aps.length} APs');
+        final files = {
+          '$all.png': await _reportPng(null),
+          '$all.csv': _csv(null),
+          '$all.pdf': await _reportPdf(null),
+        };
+        if (perAp) {
+          for (final (i, ap) in _aps.indexed) {
+            _showProgress('Report for AP ${i + 1} of ${_aps.length}');
+            final name = '${_fileName}_${apFileTag(i, _aps.length, ap.bssid)}';
+            files['$name.png'] = await _reportPng(ap.bssid);
+            files['$name.pdf'] = await _reportPdf(ap.bssid);
+          }
+        }
+        final fix = surveyLocation(widget.allPoints).fix;
         return exportZip(
-          {
-            '$_fileName.png': await _reportPng(),
-            '$_fileName.jpg': await _reportJpg(),
-            '$_fileName.csv': _csv(),
-            '$_fileName.pdf': await _reportPdf(),
-          },
+          files,
           // Plain ASCII: ZIP tools read the comment in an old code page
           comment: 'SignalScout ${widget.title}, ${formatTimestamp(_createdAt)}, '
               '${fix == null ? 'no GPS fix' : 'GPS ${fix.latitude.toStringAsFixed(6)}, '
@@ -193,7 +251,7 @@ class _SummarySheetState extends State<_SummarySheet> {
 
   Future<void> _shareImage() => _run(() async {
         await SharePlus.instance.share(ShareParams(
-          files: [XFile.fromData(await _reportPng(), mimeType: 'image/png')],
+          files: [XFile.fromData(await _reportPng(widget.apFilter), mimeType: 'image/png')],
           fileNameOverrides: ['$_fileName.png'],
           title: 'Wi-Fi heatmap',
         ));
@@ -201,7 +259,7 @@ class _SummarySheetState extends State<_SummarySheet> {
 
   Future<void> _shareCsv() => _run(() async {
         await SharePlus.instance.share(ShareParams(
-          files: [XFile.fromData(_csv(), mimeType: 'text/csv')],
+          files: [XFile.fromData(_csv(widget.apFilter), mimeType: 'text/csv')],
           fileNameOverrides: ['$_fileName.csv'],
           title: 'Wi-Fi measurements',
         ));
@@ -227,7 +285,10 @@ class _SummarySheetState extends State<_SummarySheet> {
               [
                 widget.title,
                 ?_network,
-                if (s.apCount > 0) '${s.apCount} AP${s.apCount != 1 ? 's' : ''}',
+                if (widget.apFilter != null)
+                  apLabel(widget.apFilter!)
+                else if (s.apCount > 0)
+                  '${s.apCount} AP${s.apCount != 1 ? 's' : ''}',
                 '${s.count} point${s.count != 1 ? 's' : ''}',
               ].join(' · '),
               style: TextStyle(fontSize: 13, color: grey),
@@ -262,12 +323,25 @@ class _SummarySheetState extends State<_SummarySheet> {
             ),
             const SizedBox(height: 20),
 
+            // ── Access points ───────────────────────────────────────────
+            if (_aps.isNotEmpty) ...[
+              Text('Access points',
+                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+              const SizedBox(height: 8),
+              _apTable(grey),
+              const SizedBox(height: 6),
+              Text(_roamText(), style: TextStyle(fontSize: 11, color: grey)),
+              const SizedBox(height: 20),
+            ],
+
             // ── Export ──────────────────────────────────────────────────
             Row(
               children: [
                 Expanded(
                   child: FilledButton.icon(
-                    onPressed: _busy ? null : () => _saveImage(_reportPng, 'Image'),
+                    onPressed: _busy
+                        ? null
+                        : () => _saveImage(() => _reportPng(widget.apFilter), 'Image'),
                     icon: const Icon(Icons.download),
                     label: const Text('Save Image to Gallery'),
                   ),
@@ -296,11 +370,17 @@ class _SummarySheetState extends State<_SummarySheet> {
                 ),
               ],
             ),
-            if (_busy)
+            if (_busy) ...[
               const Padding(
                 padding: EdgeInsets.only(top: 12),
                 child: LinearProgressIndicator(),
               ),
+              if (_progress != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(_progress!, style: TextStyle(fontSize: 12, color: grey)),
+                ),
+            ],
             if (_status != null)
               Padding(
                 padding: const EdgeInsets.only(top: 12),
@@ -320,6 +400,71 @@ class _SummarySheetState extends State<_SummarySheet> {
         ),
       ),
     );
+  }
+
+  // One row per AP the survey's points came from; the AP the summary is
+  // filtered to is in bold
+  Widget _apTable(Color grey) {
+    TableRow row(List<String> cells, {TextStyle? style, String? subtitle}) => TableRow(
+          children: [
+            for (var i = 0; i < cells.length; i++)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(
+                  crossAxisAlignment: i < 2 ? CrossAxisAlignment.start : CrossAxisAlignment.end,
+                  children: [
+                    Text(cells[i], style: style),
+                    if (i == 0 && subtitle != null)
+                      Text(subtitle,
+                          style: TextStyle(fontSize: 10, color: grey),
+                          overflow: TextOverflow.ellipsis),
+                  ],
+                ),
+              ),
+          ],
+        );
+
+    return Table(
+      columnWidths: const {
+        0: FlexColumnWidth(2.6),
+        1: FlexColumnWidth(2.3),
+        2: FlexColumnWidth(0.9),
+        3: FlexColumnWidth(1),
+        4: FlexColumnWidth(1),
+        5: FlexColumnWidth(1.1),
+      },
+      defaultVerticalAlignment: TableCellVerticalAlignment.top,
+      border: TableBorder(horizontalInside: BorderSide(color: Colors.grey.shade200)),
+      children: [
+        row(['AP', 'Band', 'Pts', 'Avg', 'Best', 'Worst'],
+            style: TextStyle(fontSize: 11, color: grey, fontWeight: FontWeight.w600)),
+        for (final ap in _aps)
+          row(
+            [
+              '…${shortBssid(ap.bssid)}',
+              bandChannelLabel(ap.frequencyMhz) ?? '',
+              '${ap.points}',
+              '${ap.average.round()}',
+              '${ap.strongest.round()}',
+              '${ap.weakest.round()}',
+            ],
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: ap.bssid == widget.apFilter ? FontWeight.bold : FontWeight.normal,
+            ),
+            subtitle: ap.ssid,
+          ),
+      ],
+    );
+  }
+
+  String _roamText() {
+    final filter = widget.apFilter;
+    final only = filter == null ? '' : ' The summary above covers ${apLabel(filter)} only.';
+    if (_aps.length == 1) return 'RSSI in dBm. All points came from one AP.$only';
+    final n = _roams.length;
+    return 'RSSI in dBm. The phone switched to another AP $n time${n == 1 ? '' : 's'}; '
+        'arrow badges on the map mark where.$only';
   }
 
   // Where the survey was made; every exported file carries it
@@ -343,21 +488,23 @@ class _SummarySheetState extends State<_SummarySheet> {
 
   Widget _moreMenu() {
     final enabled = !_busy;
+    final ap = widget.apFilter;
     return MenuAnchor(
       menuChildren: [
         MenuItemButton(
           leadingIcon: const Icon(Icons.image_outlined),
-          onPressed: enabled ? () => _saveImage(_reportJpg, 'JPG') : null,
+          onPressed: enabled ? () => _saveImage(() => _reportJpg(ap), 'JPG') : null,
           child: const Text('Save JPG to Gallery'),
         ),
         MenuItemButton(
           leadingIcon: const Icon(Icons.table_chart_outlined),
-          onPressed: enabled ? () => _saveFile('csv', 'text/csv', () async => _csv()) : null,
+          onPressed: enabled ? () => _saveFile('csv', 'text/csv', () async => _csv(ap)) : null,
           child: const Text('Save CSV to Downloads'),
         ),
         MenuItemButton(
           leadingIcon: const Icon(Icons.picture_as_pdf_outlined),
-          onPressed: enabled ? () => _saveFile('pdf', 'application/pdf', _reportPdf) : null,
+          onPressed:
+              enabled ? () => _saveFile('pdf', 'application/pdf', () => _reportPdf(ap)) : null,
           child: const Text('Save PDF report'),
         ),
         MenuItemButton(

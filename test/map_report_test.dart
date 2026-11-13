@@ -1,6 +1,7 @@
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:my_first_app/access_points.dart';
 import 'package:my_first_app/geotag.dart';
 import 'package:my_first_app/heatmap.dart';
 import 'package:my_first_app/map_report.dart';
@@ -203,6 +204,36 @@ void main() {
       expect(decoded.width, 960);
       // Map alone is 224 logical px tall (×2); header, legend and summary add more
       expect(decoded.height, greaterThan(2 * 224 + 2 * 150));
+    });
+  });
+
+  testWidgets('the access point table goes under the summary, leaving the map as it was',
+      (tester) async {
+    await tester.runAsync(() async {
+      final recorder = ui.PictureRecorder();
+      Canvas(recorder).drawRect(const Rect.fromLTWH(0, 0, 200, 100), Paint());
+      final plan = await recorder.endRecording().toImage(200, 100);
+      final planPng = (await plan.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+      const points = [
+        SignalPoint(0.2, 0.3, -45, bssid: '94:64:24:c8:6a:20', frequencyMhz: 5220),
+        SignalPoint(0.8, 0.7, -70, bssid: '94:64:24:c8:72:00', frequencyMhz: 5765),
+      ];
+
+      Future<int> height({required bool table}) async {
+        final png = await renderMapReport(
+          floorPlan: planPng,
+          points: points,
+          title: 'Wi-Fi Mapper',
+          roamMarks: table ? const [Offset(0.8, 0.7)] : const [],
+          accessPoints: table ? accessPointStats(points) : const [],
+          roamCount: table ? 1 : 0,
+          pixelRatio: 1,
+        );
+        return (await (await ui.instantiateImageCodec(png)).getNextFrame()).image.height;
+      }
+
+      // Two rows plus the heading and the note
+      expect(await height(table: true), greaterThan(await height(table: false) + 60));
     });
   });
 }
