@@ -87,4 +87,51 @@ void main() {
       expect(m.toPoint().geo, isNull);
     });
   });
+
+  group('FreshReadings', () {
+    DateTime at(double seconds) => t0.add(Duration(milliseconds: (seconds * 1000).round()));
+
+    test('the first step of a walk records the reading taken at the start', () {
+      final f = FreshReadings()..add(reading(0, -50));
+      expect(f.take(at(0.6))?.rssi, -50);
+    });
+
+    test('steps record nothing until a new value comes in, then once', () {
+      final f = FreshReadings()..add(reading(0, -50));
+      f.take(at(0.5));
+      f.add(reading(0.5, -50));
+      expect(f.take(at(1.1)), isNull);
+      f.add(reading(1.0, -50));
+      expect(f.take(at(1.6)), isNull);
+      f.add(reading(1.5, -58)); // Android refreshed
+      expect(f.take(at(2.2))?.rssi, -58);
+      expect(f.take(at(2.8)), isNull); // already used
+    });
+
+    test('an unchanged value counts as new 3 s after the last point', () {
+      final f = FreshReadings()..add(reading(0, -50));
+      f.take(at(0.5));
+      f.add(reading(3.0, -50));
+      expect(f.take(at(3.4)), isNull);
+      expect(f.take(at(3.5))?.rssi, -50);
+    });
+
+    test('switching AP counts as new even with the same RSSI', () {
+      final f = FreshReadings()..add(reading(0, -50));
+      f.take(at(0.5));
+      f.add(reading(1.0, -50, bssid: apB));
+      expect(f.take(at(1.2))?.bssid, apB);
+    });
+
+    test('nothing while disconnected; a new walk records at once', () {
+      final f = FreshReadings()..add(reading(0, -50));
+      f.take(at(0.5));
+      f.add(null);
+      expect(f.take(at(4)), isNull);
+      f.add(reading(4.5, -50)); // connected again: counts as new
+      expect(f.take(at(5))?.rssi, -50);
+      f.restart();
+      expect(f.take(at(5.5))?.rssi, -50);
+    });
+  });
 }

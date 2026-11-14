@@ -32,6 +32,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   LinkSample? _link; // latest reading of the connected link
   bool _showGrid = true;
   bool _showHeatmap = true;
+  bool _measuredOnly = true; // grey beyond the reach of the points
   Offset? _probe; // long-press inspection point, relative 0–1 coords
 
   // Indoor PDR (pedestrian dead reckoning) tracking state
@@ -50,6 +51,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   bool _shaking = false; // steps are paused while the phone moves too fast
 
   final LinkSampler _sampler = LinkSampler();
+  final FreshReadings _fresh = FreshReadings(); // which steps record a point
   Timer? _pollTimer;
   bool _polling = false;
   StreamSubscription<CompassEvent>? _compassSub;
@@ -88,7 +90,9 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     final needed = widget.active || _tracking;
     if (needed && _pollTimer == null) {
       _poll();
-      _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) => _poll());
+      // Faster than Android's own RSSI refresh, so a new value reaches a
+      // point within about one step
+      _pollTimer = Timer.periodic(const Duration(milliseconds: 500), (_) => _poll());
       _compassSub = FlutterCompass.events?.listen(_onCompass);
       _geo.start();
     } else if (!needed && _pollTimer != null) {
@@ -106,6 +110,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     final reading = await _sampler.read();
     _polling = false;
     if (!mounted) return;
+    _fresh.add(reading);
     final previous = _link;
     if (widget.active && (previous?.rssi != reading?.rssi || previous?.bssid != reading?.bssid)) {
       setState(() => _link = reading);
@@ -263,6 +268,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       return;
     }
     final detector = StepDetector();
+    _fresh.restart();
     setState(() {
       _sessionSteps = 0;
       _ignoredSteps = 0;
@@ -311,7 +317,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   }
 
   // Dead-reckoning step: move the estimated position by `steps` in the
-  // calibrated heading direction, then auto-record a signal point there.
+  // calibrated heading direction, then record a signal point there if a new
+  // reading has come in since the last point (see FreshReadings).
   void _advance(int steps) {
     final pos = _currentPos;
     final width = _floorWidthMeters;
@@ -328,7 +335,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       (pos.dy + dry).clamp(0.0, 1.0),
     );
 
-    final link = _link;
+    final link = _fresh.take(DateTime.now());
     setState(() {
       _sessionSteps += steps;
       _currentPos = newPos;
@@ -376,12 +383,15 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   }
 
   // Removes the last point together with the path walked since the point
-  // before it; the position steps back there, so a walk continues from it
+  // before it (or since the start); the position steps back there, so a walk
+  // continues from it
   void _removeLastPoint() {
     if (_points.isEmpty) return;
     setState(() {
       _points.removeLast();
-      _path.removeRange(_pointPathIndex.removeLast(), _path.length);
+      _pointPathIndex.removeLast();
+      final keep = _pointPathIndex.isEmpty ? 1 : _pointPathIndex.last + 1;
+      _path.removeRange(min(keep, _path.length), _path.length);
       if (_path.isNotEmpty) _currentPos = _path.last;
     });
   }
@@ -397,6 +407,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
         path: _path,
         showGrid: _showGrid,
         showHeatmap: _showHeatmap,
+        measuredOnly: _measuredOnly,
       );
 
   @override
@@ -481,8 +492,11 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
             MapLayerBar(
               showGrid: _showGrid,
               showHeatmap: _showHeatmap,
+              measuredOnly: _measuredOnly,
               onGridChanged: (v) => setState(() => _showGrid = v),
               onHeatmapChanged: (v) => setState(() => _showHeatmap = v),
+              onMeasuredOnlyChanged: (v) => setState(() => _measuredOnly = v),
+              widthMeters: _floorWidthMeters,
               leading: ApFilterChip(
                 points: _points,
                 selected: _shownAp,
@@ -596,6 +610,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       for (final i in roamIndexes(_points))
         if (shownAp == null || _points[i].bssid == shownAp) _points[i],
     ];
+    final reach = _measuredOnly ? measuredReach(_floorWidthMeters) : null;
     return SingleChildScrollView(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -647,7 +662,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                         child: RepaintBoundary(
                           child: Opacity(
                             opacity: kHeatmapOpacity,
-                            child: CustomPaint(painter: HeatmapPainter(shown)),
+                            child: CustomPaint(painter: HeatmapPainter(shown, reach: reach)),
                           ),
                         ),
                       ),
@@ -719,6 +734,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                         rel: _probe!,
                         size: size,
                         widthMeters: _floorWidthMeters,
+                        reach: reach,
                       ),
                   ],
                 ),

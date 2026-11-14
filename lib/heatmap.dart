@@ -69,16 +69,52 @@ double interpolateRssi(List<SignalPoint> points, double rx, double ry, double as
   return valueSum / weightSum;
 }
 
+// ── Measured area only ───────────────────────────────────────────────────────
+// IDW gives every spot a colour, however far it is from a measured point.
+// With the reach on, the heatmap and the floor-area numbers cover only the
+// floor within this distance of a point, and the rest is grey. 3 m is a
+// first value to test.
+
+const double kReachMeters = 3;
+const double kReachShareOfWidth = 0.15; // until the scale is set
+const Color kNotMeasuredColor = Color(0xFF9E9E9E);
+
+/// The reach in floor plan widths, the unit [interpolateRssi] measures in.
+double measuredReach(double? widthMeters) =>
+    widthMeters != null && widthMeters > 0 ? kReachMeters / widthMeters : kReachShareOfWidth;
+
+/// e.g. "3 m", or "15% of width" until the scale is set.
+String measuredReachLabel(double? widthMeters) => widthMeters != null && widthMeters > 0
+    ? '${_fmtMeters(kReachMeters)} m'
+    : '${(kReachShareOfWidth * 100).round()}% of width';
+
+/// Distance to the nearest point, in floor plan widths; `aspect` as in
+/// [interpolateRssi].
+double nearestPointDistance(List<SignalPoint> points, double rx, double ry, double aspect) {
+  var best = double.infinity;
+  for (final p in points) {
+    final dx = rx - p.x;
+    final dy = (ry - p.y) * aspect;
+    best = min(best, dx * dx + dy * dy);
+  }
+  return sqrt(best);
+}
+
 // ── FR-12: smooth heatmap ────────────────────────────────────────────────────
 // IDW is sampled on a coarse mesh and the GPU blends colours across each
 // triangle, giving continuous gradients. Wrap in a RepaintBoundary so it only
-// recomputes when the points change.
+// recomputes when the points change. With `reach` (floor plan widths), the
+// floor further than that from every point turns grey instead.
 
 class HeatmapPainter extends CustomPainter {
   final List<SignalPoint> points;
-  HeatmapPainter(List<SignalPoint> points) : points = List.unmodifiable(points);
+  final double? reach;
+  HeatmapPainter(List<SignalPoint> points, {this.reach}) : points = List.unmodifiable(points);
 
   static const _cols = 60;
+  // Past the reach, the colour turns grey over this share of it, which keeps
+  // the edge smooth between the mesh nodes
+  static const _fade = 0.2;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -86,6 +122,7 @@ class HeatmapPainter extends CustomPainter {
     final aspect = size.height / size.width;
     final rows = max(1, min(200, (_cols * aspect).round()));
     final nodes = (_cols + 1) * (rows + 1);
+    final reach = this.reach;
 
     final positions = Float32List(nodes * 2);
     final colors = Int32List(nodes);
@@ -96,7 +133,14 @@ class HeatmapPainter extends CustomPainter {
         final rx = i / _cols;
         positions[n * 2] = rx * size.width;
         positions[n * 2 + 1] = ry * size.height;
-        colors[n] = rssiColor(interpolateRssi(points, rx, ry, aspect)).toARGB32();
+        var color = rssiColor(interpolateRssi(points, rx, ry, aspect));
+        if (reach != null) {
+          final past = nearestPointDistance(points, rx, ry, aspect) - reach;
+          if (past > 0) {
+            color = Color.lerp(color, kNotMeasuredColor, min(1.0, past / (reach * _fade)))!;
+          }
+        }
+        colors[n] = color.toARGB32();
         n++;
       }
     }
@@ -129,7 +173,7 @@ class HeatmapPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(HeatmapPainter old) => !listEquals(old.points, points);
+  bool shouldRepaint(HeatmapPainter old) => !listEquals(old.points, points) || old.reach != reach;
 }
 
 // ── Grid overlay ─────────────────────────────────────────────────────────────
@@ -264,6 +308,7 @@ class SignalProbe extends StatelessWidget {
   final Offset rel;
   final Size size;
   final double? widthMeters;
+  final double? reach; // as in HeatmapPainter: further away is not measured
 
   const SignalProbe({
     super.key,
@@ -271,6 +316,7 @@ class SignalProbe extends StatelessWidget {
     required this.rel,
     required this.size,
     this.widthMeters,
+    this.reach,
   });
 
   @override
@@ -278,9 +324,19 @@ class SignalProbe extends StatelessWidget {
     const bubbleWidth = 130.0;
     final px = rel.dx * size.width;
     final py = rel.dy * size.height;
-    final rssi = points.isEmpty
+    final aspect = size.height / size.width;
+    final rssi = points.isEmpty ? null : interpolateRssi(points, rel.dx, rel.dy, aspect);
+    final nearest = points.isEmpty ? null : nearestPointDistance(points, rel.dx, rel.dy, aspect);
+    final reach = this.reach;
+    final far = nearest != null && reach != null && nearest > reach;
+    final width = widthMeters;
+    final String? detail = rssi == null
         ? null
-        : interpolateRssi(points, rel.dx, rel.dy, size.height / size.width);
+        : !far
+            ? rssiQuality(rssi)
+            : width != null && width > 0
+                ? 'Nearest point ${(nearest * width).toStringAsFixed(1)} m'
+                : 'Far from the points';
     final left = (px - bubbleWidth / 2).clamp(0.0, max(0.0, size.width - bubbleWidth)).toDouble();
     final top = py - 84 < 0 ? py + 20 : py - 84;
 
@@ -315,16 +371,19 @@ class SignalProbe extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      rssi != null ? '${rssi.round()} dBm' : 'No data yet',
+                      rssi == null
+                          ? 'No data yet'
+                          : far
+                              ? 'Not measured'
+                              : '${rssi.round()} dBm',
                       style: TextStyle(
-                        color: rssi != null ? rssiColor(rssi) : Colors.white,
+                        color: rssi != null && !far ? rssiColor(rssi) : Colors.white,
                         fontSize: 16,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    if (rssi != null)
-                      Text(rssiQuality(rssi),
-                          style: const TextStyle(color: Colors.white, fontSize: 11)),
+                    if (detail != null)
+                      Text(detail, style: const TextStyle(color: Colors.white, fontSize: 11)),
                     Text(
                       gridPositionLabel(rel, size, widthMeters),
                       style: const TextStyle(color: Colors.white70, fontSize: 10),
@@ -340,50 +399,65 @@ class SignalProbe extends StatelessWidget {
   }
 }
 
-// ── Grid / Heatmap switches ──────────────────────────────────────────────────
+// ── Grid / Heatmap / reach switches ──────────────────────────────────────────
 // Sits in a strip above the floor plan so it never covers the plan or the
-// grid labels.
+// grid labels. On a narrow screen the switches move under the leading chip.
 
 class MapLayerBar extends StatelessWidget {
   final bool showGrid;
   final bool showHeatmap;
+  final bool measuredOnly; // grey beyond the reach of the points
   final ValueChanged<bool> onGridChanged;
   final ValueChanged<bool> onHeatmapChanged;
+  final ValueChanged<bool> onMeasuredOnlyChanged;
+  final double? widthMeters; // for the reach shown on its switch
   final Widget? leading; // on the left, such as the AP filter
 
   const MapLayerBar({
     super.key,
     required this.showGrid,
     required this.showHeatmap,
+    required this.measuredOnly,
     required this.onGridChanged,
     required this.onHeatmapChanged,
+    required this.onMeasuredOnlyChanged,
+    this.widthMeters,
     this.leading,
   });
 
   @override
   Widget build(BuildContext context) {
+    FilterChip chip(IconData icon, String label, bool selected, ValueChanged<bool> onSelected,
+            {String? tooltip}) =>
+        FilterChip(
+          avatar: Icon(icon, size: 16),
+          label: Text(label),
+          tooltip: tooltip,
+          selected: selected,
+          showCheckmark: false,
+          visualDensity: VisualDensity.compact,
+          onSelected: onSelected,
+        );
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-      child: Row(
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 4,
         children: [
-          ?leading,
-          const Spacer(),
-          FilterChip(
-            avatar: const Icon(Icons.grid_on, size: 16),
-            label: const Text('Grid'),
-            selected: showGrid,
-            showCheckmark: false,
-            visualDensity: VisualDensity.compact,
-            onSelected: onGridChanged,
-          ),
-          const SizedBox(width: 8),
-          FilterChip(
-            avatar: const Icon(Icons.blur_on, size: 16),
-            label: const Text('Heatmap'),
-            selected: showHeatmap,
-            showCheckmark: false,
-            visualDensity: VisualDensity.compact,
-            onSelected: onHeatmapChanged,
+          leading ?? const SizedBox.shrink(),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              chip(Icons.grid_on, 'Grid', showGrid, onGridChanged),
+              chip(Icons.blur_on, 'Heatmap', showHeatmap, onHeatmapChanged),
+              chip(Icons.track_changes, measuredReachLabel(widthMeters), measuredOnly,
+                  onMeasuredOnlyChanged,
+                  tooltip: 'Grey beyond ${measuredReachLabel(widthMeters)} of a measured point'),
+            ],
           ),
         ],
       ),

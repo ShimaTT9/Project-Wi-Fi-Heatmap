@@ -128,3 +128,44 @@ class SpotMeasurement {
   SignalPoint toPoint({GeoFix? geo}) =>
       SignalPoint.fromReadings(position.dx, position.dy, _readings, time: start, geo: geo);
 }
+
+/// Decides which steps of a Tracker walk record a point.
+///
+/// Android refreshes RSSI only every few seconds, so most steps would repeat
+/// a value read at a spot already passed. A step records a point only once a
+/// new reading has come in since the last point: the value or the AP changed,
+/// or [settle] passed, as Android may refresh to the same value. The first
+/// step of a walk records the reading taken at the start.
+class FreshReadings {
+  static const settle = SpotMeasurement.settle;
+
+  LinkSample? _latest;
+  DateTime? _changedAt; // when the latest value came in
+  DateTime? _usedAt; // when the last point was recorded
+
+  /// Every poll's reading; null while not connected.
+  void add(LinkSample? reading) {
+    final last = _latest;
+    if (reading != null &&
+        (last == null || reading.rssi != last.rssi || reading.bssid != last.bssid)) {
+      _changedAt = reading.time;
+    }
+    _latest = reading;
+  }
+
+  /// A new walk: its first step records a point.
+  void restart() => _usedAt = null;
+
+  /// The reading for a point at the step taken at [now], or null when nothing
+  /// new has come in since the last point.
+  LinkSample? take(DateTime now) {
+    final reading = _latest;
+    if (reading == null) return null;
+    final used = _usedAt;
+    if (used != null && !_changedAt!.isAfter(used) && now.difference(used) < settle) {
+      return null;
+    }
+    _usedAt = now;
+    return reading;
+  }
+}

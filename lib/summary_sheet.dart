@@ -14,7 +14,8 @@ import 'wifi_link.dart';
 // Bottom sheet with the signal summary and the exports. Works on a snapshot,
 // so a walk still running in the Tracker doesn't change it. With [apFilter]
 // set, the summary and the exports cover that AP's points only; the AP table
-// always lists every AP.
+// always lists every AP. With [measuredOnly], the floor beyond the reach of
+// the points counts as not measured, as the map greys it.
 Future<void> showSignalSummary(
   BuildContext context, {
   required String title,
@@ -26,6 +27,7 @@ Future<void> showSignalSummary(
   List<Offset> path = const [],
   bool showGrid = true,
   bool showHeatmap = true,
+  bool measuredOnly = false,
 }) {
   final all = List<SignalPoint>.unmodifiable(points);
   return showModalBottomSheet<void>(
@@ -43,6 +45,7 @@ Future<void> showSignalSummary(
       path: List.unmodifiable(path),
       showGrid: showGrid,
       showHeatmap: showHeatmap,
+      measuredOnly: measuredOnly,
     ),
   );
 }
@@ -58,6 +61,7 @@ class _SummarySheet extends StatefulWidget {
   final List<Offset> path;
   final bool showGrid;
   final bool showHeatmap;
+  final bool measuredOnly;
 
   const _SummarySheet({
     required this.title,
@@ -70,6 +74,7 @@ class _SummarySheet extends StatefulWidget {
     required this.path,
     required this.showGrid,
     required this.showHeatmap,
+    required this.measuredOnly,
   });
 
   @override
@@ -77,8 +82,8 @@ class _SummarySheet extends StatefulWidget {
 }
 
 class _SummarySheetState extends State<_SummarySheet> {
-  late final SignalSummary _summary =
-      summarizeSignal(widget.points, widget.aspect, widthMeters: widget.widthMeters)!;
+  late final SignalSummary _summary = summarizeSignal(widget.points, widget.aspect,
+      widthMeters: widget.widthMeters, measuredOnly: widget.measuredOnly)!;
   late final _where = surveyLocation(widget.points);
   late final _aps = accessPointStats(widget.allPoints);
   late final _roams = roamIndexes(widget.allPoints);
@@ -145,6 +150,7 @@ class _SummarySheetState extends State<_SummarySheet> {
           path: widget.path,
           showGrid: widget.showGrid,
           showHeatmap: widget.showHeatmap,
+          measuredOnly: widget.measuredOnly,
           network: await _networkFuture,
           createdAt: _createdAt,
         ),
@@ -313,11 +319,15 @@ class _SummarySheetState extends State<_SummarySheet> {
             Text('Floor area by signal quality',
                 style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
             const SizedBox(height: 8),
-            for (var i = 0; i < kQualityBands.length; i++) _bandRow(i, grey),
+            for (var i = 0; i < kQualityBands.length; i++)
+              _areaRow(kQualityBands[i].$1, qualityBandRange(i), qualityBandColor(i),
+                  s.coverage[i], s.bandAreaM2(i), grey),
+            if (s.notMeasured case final share?)
+              _areaRow('Not measured', notMeasuredRange(widget.widthMeters), kNotMeasuredColor,
+                  share, s.notMeasuredAreaM2, grey),
             const SizedBox(height: 6),
             Text(
-              'Dots are measured values. The rest of the floor is estimated by '
-              'IDW interpolation between them.'
+              '${floorAreaNote(measuredOnly: widget.measuredOnly, widthMeters: widget.widthMeters)}'
               '${s.floorAreaM2 == null ? ' Set Scale to see areas in m².' : ''}',
               style: TextStyle(fontSize: 11, color: grey),
             ),
@@ -549,10 +559,9 @@ class _SummarySheetState extends State<_SummarySheet> {
     );
   }
 
-  Widget _bandRow(int band, Color grey) {
-    final share = _summary.coverage[band];
-    final area = _summary.bandAreaM2(band);
-    final color = qualityBandColor(band);
+  // One row of the floor area: a quality band, or the floor not measured
+  Widget _areaRow(
+      String name, String range, Color color, double share, double? area, Color grey) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
@@ -568,9 +577,8 @@ class _SummarySheetState extends State<_SummarySheet> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(kQualityBands[band].$1,
-                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                Text(qualityBandRange(band), style: TextStyle(fontSize: 11, color: grey)),
+                Text(name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                Text(range, style: TextStyle(fontSize: 11, color: grey)),
               ],
             ),
           ),

@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -63,6 +64,41 @@ void main() {
       expect(s.network, isNull);
       expect(s.apCount, 0);
     });
+
+    test('measured only: the floor beyond 3 m of every point is not measured', () {
+      const points = [SignalPoint(0.5, 0.5, -40)];
+      final s = summarizeSignal(points, 1, widthMeters: 10, measuredOnly: true)!;
+      // A 3 m circle on a 10 m × 10 m floor: 28.3 of 100 m²
+      expect(s.coverage[0], closeTo(0.283, 0.01));
+      expect(s.notMeasured, closeTo(0.717, 0.01));
+      expect(s.notMeasuredAreaM2, closeTo(71.7, 1));
+      expect(s.coverage.reduce((a, b) => a + b) + s.notMeasured!, closeTo(1, 1e-9));
+      // Off: the whole floor is estimated, as before
+      final whole = summarizeSignal(points, 1, widthMeters: 10)!;
+      expect(whole.notMeasured, isNull);
+      expect(whole.notMeasuredAreaM2, isNull);
+      expect(whole.coverage[0], 1.0);
+    });
+
+    test('measured only reaches 15% of the width until the scale is set', () {
+      final s = summarizeSignal(const [SignalPoint(0.5, 0.5, -40)], 1, measuredOnly: true)!;
+      expect(s.notMeasured, closeTo(1 - pi * 0.15 * 0.15, 0.01));
+    });
+  });
+
+  test('reach: 3 m on the plan, or 15% of its width without the scale', () {
+    expect(measuredReach(20), 0.15);
+    expect(measuredReach(6), 0.5);
+    expect(measuredReach(null), 0.15);
+    expect(measuredReachLabel(20), '3 m');
+    expect(measuredReachLabel(null), '15% of width');
+    expect(notMeasuredRange(20), '> 3 m');
+    // Distances in plan widths: the plan is half as tall as it is wide
+    expect(
+      nearestPointDistance(
+          const [SignalPoint(0.1, 0.1, -50), SignalPoint(0.5, 0.5, -50)], 0.5, 0.9, 0.5),
+      closeTo(0.2, 1e-9),
+    );
   });
 
   test('quality bands keep the Mapper thresholds', () {
@@ -234,6 +270,29 @@ void main() {
 
       // Two rows plus the heading and the note
       expect(await height(table: true), greaterThan(await height(table: false) + 60));
+    });
+  });
+
+  testWidgets('measured only adds the not-measured row to the report', (tester) async {
+    await tester.runAsync(() async {
+      final recorder = ui.PictureRecorder();
+      Canvas(recorder).drawRect(const Rect.fromLTWH(0, 0, 200, 100), Paint());
+      final plan = await recorder.endRecording().toImage(200, 100);
+      final planPng = (await plan.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+
+      Future<int> height({required bool measuredOnly}) async {
+        final png = await renderMapReport(
+          floorPlan: planPng,
+          points: const [SignalPoint(0.2, 0.3, -45)],
+          title: 'Wi-Fi Mapper',
+          widthMeters: 20,
+          measuredOnly: measuredOnly,
+          pixelRatio: 1,
+        );
+        return (await (await ui.instantiateImageCodec(png)).getNextFrame()).image.height;
+      }
+
+      expect(await height(measuredOnly: true), greaterThan(await height(measuredOnly: false)));
     });
   });
 }

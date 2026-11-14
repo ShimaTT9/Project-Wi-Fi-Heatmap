@@ -9,7 +9,9 @@ import 'wifi_link.dart';
 
 // ── Signal summary ───────────────────────────────────────────────────────────
 // Stats of the measured points, plus how much of the floor falls in each
-// quality band — sampled from the same IDW surface the heatmap draws.
+// quality band — sampled from the same IDW surface the heatmap draws. With
+// `measuredOnly`, the floor beyond the reach of every point counts as not
+// measured instead, as the heatmap greys it.
 
 class SignalSummary {
   final int count;
@@ -17,6 +19,7 @@ class SignalSummary {
   final double strongest;
   final double weakest;
   final List<double> coverage; // share of floor area (0–1) per kQualityBands entry
+  final double? notMeasured; // share of floor area beyond the reach; null without it
   final double? floorAreaM2; // known only once the scale is set
   final String? network; // the SSID most points were measured on
   final int apCount; // distinct access points (BSSIDs) the points came from
@@ -27,25 +30,36 @@ class SignalSummary {
     required this.strongest,
     required this.weakest,
     required this.coverage,
+    this.notMeasured,
     this.floorAreaM2,
     this.network,
     this.apCount = 0,
   });
 
-  double? bandAreaM2(int band) => floorAreaM2 == null ? null : floorAreaM2! * coverage[band];
+  double? bandAreaM2(int band) => _area(coverage[band]);
+  double? get notMeasuredAreaM2 => notMeasured == null ? null : _area(notMeasured!);
+  double? _area(double share) => floorAreaM2 == null ? null : floorAreaM2! * share;
 }
 
 const _coverageCols = 60;
 
 // `aspect` = floor plan height / width. Returns null when nothing is measured.
-SignalSummary? summarizeSignal(List<SignalPoint> points, double aspect, {double? widthMeters}) {
+SignalSummary? summarizeSignal(List<SignalPoint> points, double aspect,
+    {double? widthMeters, bool measuredOnly = false}) {
   if (points.isEmpty) return null;
   final rows = max(1, (_coverageCols * aspect).round());
+  final reach = measuredOnly ? measuredReach(widthMeters) : null;
   final counts = List.filled(kQualityBands.length, 0);
+  var far = 0;
   for (var j = 0; j < rows; j++) {
     for (var i = 0; i < _coverageCols; i++) {
-      final v = interpolateRssi(points, (i + 0.5) / _coverageCols, (j + 0.5) / rows, aspect);
-      counts[qualityBand(v)]++;
+      final rx = (i + 0.5) / _coverageCols;
+      final ry = (j + 0.5) / rows;
+      if (reach != null && nearestPointDistance(points, rx, ry, aspect) > reach) {
+        far++;
+      } else {
+        counts[qualityBand(interpolateRssi(points, rx, ry, aspect))]++;
+      }
     }
   }
   final samples = rows * _coverageCols;
@@ -60,6 +74,7 @@ SignalSummary? summarizeSignal(List<SignalPoint> points, double aspect, {double?
     strongest: rssi.reduce(max),
     weakest: rssi.reduce(min),
     coverage: [for (final c in counts) c / samples],
+    notMeasured: reach == null ? null : far / samples,
     floorAreaM2:
         widthMeters != null && widthMeters > 0 ? widthMeters * widthMeters * aspect : null,
     network: ssidCounts.isEmpty
@@ -77,6 +92,16 @@ String qualityBandRange(int band) {
   if (lo.isInfinite) return '< $hi dBm';
   return '${lo.round()} to ${hi - 1} dBm';
 }
+
+// Range of the not-measured row, e.g. "> 3 m"
+String notMeasuredRange(double? widthMeters) => '> ${measuredReachLabel(widthMeters)}';
+
+// The note under the floor-area rows
+String floorAreaNote({required bool measuredOnly, double? widthMeters}) => measuredOnly
+    ? 'Dots are measured values. Floor within ${measuredReachLabel(widthMeters)} of a dot is '
+        'estimated by IDW interpolation; the rest is grey, not measured.'
+    : 'Dots are measured values. The rest of the floor is estimated by IDW '
+        'interpolation between them.';
 
 // Heatmap colour at the middle of the band
 Color qualityBandColor(int band) {
@@ -182,7 +207,9 @@ String _csvText(String s) {
 // app, then scaled up by `pixelRatio` for a sharp image. With `apFilter`, the
 // points are that AP's only; `roamMarks` (relative 0–1 coords) are the points
 // where the phone switched to another AP, and `accessPoints` the table of
-// every AP in the survey, drawn small under the summary.
+// every AP in the survey, drawn small under the summary. With `measuredOnly`,
+// the map and the floor-area numbers leave out the floor beyond the reach of
+// the points, as on screen.
 
 const _reportWidth = 480.0;
 const _pad = 16.0;
@@ -200,6 +227,7 @@ Future<Uint8List> renderMapReport({
   List<Offset> path = const [],
   bool showGrid = true,
   bool showHeatmap = true,
+  bool measuredOnly = false,
   String? network,
   DateTime? createdAt,
   double pixelRatio = 3,
@@ -209,7 +237,8 @@ Future<Uint8List> renderMapReport({
   codec.dispose();
 
   final aspect = plan.height / plan.width;
-  final summary = summarizeSignal(points, aspect, widthMeters: widthMeters);
+  final summary =
+      summarizeSignal(points, aspect, widthMeters: widthMeters, measuredOnly: measuredOnly);
   final grey = Colors.grey.shade600;
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder)..scale(pixelRatio);
@@ -253,7 +282,8 @@ Future<Uint8List> renderMapReport({
       Offset.zero & mapSize,
       Paint()..color = Colors.black.withValues(alpha: kHeatmapOpacity),
     );
-    HeatmapPainter(points).paint(canvas, mapSize);
+    HeatmapPainter(points, reach: measuredOnly ? measuredReach(widthMeters) : null)
+        .paint(canvas, mapSize);
     canvas.restore();
   }
   if (showGrid) GridPainter(widthMeters: widthMeters).paint(canvas, mapSize);
@@ -275,7 +305,7 @@ Future<Uint8List> renderMapReport({
 
   y = _legend(canvas, y, grey);
 
-  if (summary != null) y = _summary(canvas, summary, y + 16, grey);
+  if (summary != null) y = _summary(canvas, summary, y + 16, grey, widthMeters);
   if (accessPoints.isNotEmpty) {
     y = _accessPoints(canvas, accessPoints, roamCount, apFilter, y + 14, grey);
   }
@@ -384,7 +414,7 @@ double _legend(Canvas canvas, double y, Color grey) {
   return y + tickHeight;
 }
 
-double _summary(Canvas canvas, SignalSummary s, double y, Color grey) {
+double _summary(Canvas canvas, SignalSummary s, double y, Color grey, double? widthMeters) {
   y += _text(canvas, 'Signal Summary', Offset(_pad, y), size: 14, weight: FontWeight.bold);
   y += 8;
 
@@ -411,21 +441,19 @@ double _summary(Canvas canvas, SignalSummary s, double y, Color grey) {
   y += 6;
 
   const nameX = _pad + 16;
-  const rangeX = _pad + 86;
+  const rangeX = _pad + 94; // leaves room for "Not measured"
   const barX = _pad + 186;
   // Without a scale there is no m² column, so the bar and % use that space
   final hasArea = s.floorAreaM2 != null;
   final pctRight = _pad + _contentWidth - (hasArea ? 56 : 0);
   final barEnd = pctRight - 48;
-  for (var i = 0; i < kQualityBands.length; i++) {
-    final color = qualityBandColor(i);
-    final share = s.coverage[i];
+  void row(String name, String range, Color color, double share, double? area) {
     canvas.drawRRect(
       RRect.fromRectAndRadius(Rect.fromLTWH(_pad, y + 3, 10, 10), const Radius.circular(2)),
       Paint()..color = color,
     );
-    _text(canvas, kQualityBands[i].$1, Offset(nameX, y + 1), size: 11, weight: FontWeight.w600);
-    _text(canvas, qualityBandRange(i), Offset(rangeX, y + 2), size: 10, color: grey);
+    _text(canvas, name, Offset(nameX, y + 1), size: 11, weight: FontWeight.w600);
+    _text(canvas, range, Offset(rangeX, y + 2), size: 10, color: grey);
 
     final track = Rect.fromLTWH(barX, y + 4, barEnd - barX, 8);
     canvas
@@ -439,7 +467,6 @@ double _summary(Canvas canvas, SignalSummary s, double y, Color grey) {
 
     _text(canvas, '${(share * 100).toStringAsFixed(0)}%', Offset(pctRight, y + 1),
         size: 11, weight: FontWeight.w600, anchor: 1);
-    final area = s.bandAreaM2(i);
     if (area != null) {
       _text(canvas, '${area.toStringAsFixed(1)} m²', Offset(_pad + _contentWidth, y + 2),
           size: 10, color: grey, anchor: 1);
@@ -447,11 +474,20 @@ double _summary(Canvas canvas, SignalSummary s, double y, Color grey) {
     y += 18;
   }
 
+  for (var i = 0; i < kQualityBands.length; i++) {
+    row(kQualityBands[i].$1, qualityBandRange(i), qualityBandColor(i), s.coverage[i],
+        s.bandAreaM2(i));
+  }
+  final notMeasured = s.notMeasured;
+  if (notMeasured != null) {
+    row('Not measured', notMeasuredRange(widthMeters), kNotMeasuredColor, notMeasured,
+        s.notMeasuredAreaM2);
+  }
+
   y += 6;
   y += _text(
     canvas,
-    'Dots are measured values. The rest of the floor is estimated by IDW '
-    'interpolation between them.',
+    floorAreaNote(measuredOnly: notMeasured != null, widthMeters: widthMeters),
     Offset(_pad, y),
     size: 9,
     color: grey,

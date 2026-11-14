@@ -28,6 +28,7 @@ class _MapperPageState extends State<MapperPage> {
   SpotMeasurement? _measuring; // the tapped spot being measured
   bool _showGrid = true;
   bool _showHeatmap = true;
+  bool _measuredOnly = true; // grey beyond the reach of the points
   Offset? _probe; // long-press inspection point, relative 0–1 coords
   double? _floorWidthMeters;
   TwoPointScale? _scalePick; // set while the scale's two points are placed
@@ -235,6 +236,7 @@ class _MapperPageState extends State<MapperPage> {
         widthMeters: _floorWidthMeters,
         showGrid: _showGrid,
         showHeatmap: _showHeatmap,
+        measuredOnly: _measuredOnly,
       );
 
   String _statusText() {
@@ -350,8 +352,11 @@ class _MapperPageState extends State<MapperPage> {
             MapLayerBar(
               showGrid: _showGrid,
               showHeatmap: _showHeatmap,
+              measuredOnly: _measuredOnly,
               onGridChanged: (v) => setState(() => _showGrid = v),
               onHeatmapChanged: (v) => setState(() => _showHeatmap = v),
+              onMeasuredOnlyChanged: (v) => setState(() => _measuredOnly = v),
+              widthMeters: _floorWidthMeters,
               leading: ApFilterChip(
                 points: _points,
                 selected: _shownAp,
@@ -407,6 +412,7 @@ class _MapperPageState extends State<MapperPage> {
       for (final i in roamIndexes(_points))
         if (shownAp == null || _points[i].bssid == shownAp) _points[i],
     ];
+    final reach = _measuredOnly ? measuredReach(_floorWidthMeters) : null;
     return SingleChildScrollView(
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -458,7 +464,7 @@ class _MapperPageState extends State<MapperPage> {
                         child: RepaintBoundary(
                           child: Opacity(
                             opacity: kHeatmapOpacity,
-                            child: CustomPaint(painter: HeatmapPainter(shown)),
+                            child: CustomPaint(painter: HeatmapPainter(shown, reach: reach)),
                           ),
                         ),
                       ),
@@ -520,6 +526,7 @@ class _MapperPageState extends State<MapperPage> {
                         rel: _probe!,
                         size: size,
                         widthMeters: _floorWidthMeters,
+                        reach: reach,
                       ),
                   ],
                 ),
