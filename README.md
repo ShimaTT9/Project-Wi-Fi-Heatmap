@@ -27,18 +27,20 @@ It was developed as the senior project *Wireless Signal Strength Mapping and Dea
 - Import a floor plan (PNG or JPG) and optionally set its scale to turn the grid into metres: mark two points a known distance apart, such as the ends of a wall, dragging them into place under a magnifier, and enter that distance; type the plan's real width; or, for a plan drawn to scale, enter how many centimetres one pixel stands for.
 - **Tap to measure:** the app waits for a fresh RSSI reading, collects readings for 3 s and stores their median together with the access point they came from.
 - Smooth IDW heatmap on a continuous −30 to −90 dBm scale, switchable heatmap and grid layers, and a long-press probe that shows the interpolated value at any spot.
+- **Measured area only:** a third layer chip greys out the floor more than 3 m from every point (15% of the plan's width until the scale is set), so the heatmap does not claim coverage far from any measurement. The probe shows "Not measured" there, with the distance to the nearest point.
 - An alert when the phone roams to another access point; a point never mixes readings from two access points.
 - **Access points:** once the points come from two or more APs, an AP chip above the map shows one AP's points and heatmap at a time. Arrow badges mark the points where the phone switched to another AP.
 
 ### Wi-Fi Tracker
 
 - Records RSSI automatically while you walk, without GPS: step detection from the accelerometer and gyroscope, and the compass heading, move the position 0.75 m per step.
-- Walked path and heading arrow drawn on the plan. Tap your true position to correct drift; Undo removes the last point and the path walked to it.
+- A step records a point only when a new RSSI reading has come in since the last point, so no two points share one reading. The position still moves on every step.
+- Walked path and heading arrow drawn on the plan. Tap your true position to correct drift; Undo removes the last point and the path walked since the point before it, and the position steps back there.
 - The AP chip and the arrow badges work as in the Mapper.
 
 ### Summary and export
 
-- Average, strongest and weakest RSSI, and the share of the floor area in each quality band (in m² once the scale is set).
+- Average, strongest and weakest RSSI, and the share of the floor area in each quality band (in m² once the scale is set). With the measured-area layer on, the floor beyond the 3 m reach counts as Not measured in the summary and the reports, and the bands and Not measured add up to 100%.
 - An access point table: band and channel, number of points, and average, best and worst RSSI for each AP, plus how many times the phone switched AP. The report image shows it in smaller type under the summary (up to 8 APs, with the floor plan at its usual size), and the PDF report lists every AP.
 - With one AP picked on the map, the summary and every export except the ZIP cover that AP's points; the access point table still lists every AP.
 - Save a PNG report (floor plan, heatmap, legend and summary) to the gallery, or share it.
@@ -160,11 +162,13 @@ Rate = N_SD × N_BPSCS × R × N_SS ÷ (T_DFT + T_GI)
 
 for every candidate generation, channel width, guard interval, one or two spatial streams and MCS, and keeps the combinations whose rate falls in [L − 0.5, L + 1) Mbps, because Android truncates the link speed. Among the matches it prefers the negotiated generation, then the AP's channel width, then the lowest MCS, then the standard guard interval. For example, 433 Mbps on Wi-Fi 5 at 80 MHz is 234 × 8 × 5/6 × 1 ÷ 3.6 µs = 433.3 Mbps: MCS 9, one stream, 0.4 µs guard interval.
 
-**Heatmap** (`lib/heatmap.dart`). Inverse distance weighting with power 2, with distances corrected for the plan's aspect ratio, evaluated on a 60-column mesh whose colours the GPU blends. The Mapper and Tracker rate coverage as Excellent ≥ −55 dBm, Good ≥ −65, Fair ≥ −75 and Dead zone below −75. The Scanner rates the connected link on its own scale: Excellent ≥ −50, Good ≥ −60, Fair ≥ −70, Weak below −70.
+**Heatmap** (`lib/heatmap.dart`). Inverse distance weighting with power 2, with distances corrected for the plan's aspect ratio, evaluated on a 60-column mesh whose colours the GPU blends. With the measured-area layer on, a mesh vertex farther than the reach R from its nearest point (3 m, or 15% of the plan's width without a scale) turns grey, fading in over 0.2 R so the edge does not show the mesh's steps. The Mapper and Tracker rate coverage as Excellent ≥ −55 dBm, Good ≥ −65, Fair ≥ −75 and Dead zone below −75. The Scanner rates the connected link on its own scale: Excellent ≥ −50, Good ≥ −60, Fair ≥ −70, Weak below −70.
 
 **Floor plan scale** (`lib/scale_tool.dart`). Positions are stored as fractions of the plan's width and height, and the scale is the plan's real width W. Two points d metres apart, Δx and Δy apart as fractions of the plan, give W = d ÷ √(Δx² + (Δy·r)²), where r is the image's height ÷ width. The two points must be at least 40 px apart on screen, because over a short line a slip of the finger changes the scale a lot. A plan drawn at c centimetres per pixel and N pixels wide is W = N × c ÷ 100 metres wide; this holds only for plans drawn to that scale, not for photos, scans or screenshots of a plan.
 
 **Spot measurement** (`lib/signal_point.dart`). Android refreshes RSSI only every few seconds, so the value at the moment of a tap can belong to the previous spot. After a tap the app waits until the reading or the access point changes, or 3 s pass, then reads every 0.5 s for 3 s and stores the median, minimum and maximum with the access point details.
+
+**Tracker points** (`lib/signal_point.dart`). The Tracker reads RSSI every 0.5 s while walking. A reading counts as new when its value or access point changes, when the phone reconnects, or when it has stayed the same for 3 s since the last point. A step takes the newest reading if it is new, and records it as a point; otherwise the step only moves the position. Because Android refreshes RSSI every 3–5 s, this gives roughly one point per 4–6 steps.
 
 **Pedestrian dead reckoning** (`lib/step_detector.dart`, `lib/track_mapper_page.dart`). A complementary filter keeps track of which way is up: the gyroscope turns the estimate as the phone turns (du/dt = u × ω) and the accelerometer pulls it back towards gravity (α = 0.02). The acceleration along that axis is smoothed (EMA, α = 0.3) and a slow gravity baseline (α = 0.02) is subtracted. A step counts when the difference rises above 0.9 m/s², at least 400 ms after the previous step. Once the walker keeps a steady pace, the gap must also be at least half the usual interval (the median of the last three), so a stumble right after a step does not count twice. While the phone rotates faster than 1.5 rad/s or accelerates by more than 8 m/s², and for 1 s afterwards, no steps count. Each step moves the position by L = 0.75 m along θ, the compass heading minus the calibration offset: Δx = L·sin θ / W and Δy = −L·cos θ / H, where W and H are the plan's width and height in metres.
 
@@ -228,7 +232,7 @@ flutter analyze
 flutter test
 ```
 
-106 unit tests cover the MCS estimator, step detection, the floor plan scale, spot measurement, the access point table and roaming, link parsing and the channel plan, statistics, the summary, CSV export, PNG rendering, the EXIF GPS tags (read back with an independent parser), the PDF report and the ZIP. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
+115 unit tests cover the MCS estimator, step detection, the floor plan scale, spot measurement, the Tracker's choice of new readings, the measured-area reach, the access point table and roaming, link parsing and the channel plan, statistics, the summary, CSV export, PNG rendering, the EXIF GPS tags (read back with an independent parser), the PDF report and the ZIP. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
 
 ## Known limitations
 
@@ -238,6 +242,7 @@ flutter test
 - PDR error grows with the distance walked: the stride is fixed at 0.75 m and steel or electronics can bend the compass. The phone must point in the walking direction; tap the true position to correct drift.
 - Steps are recognised by the phone's up-and-down motion, so stamping in place at a walking rhythm counts as walking. Running moves the phone as hard as shaking does and is not counted; walk at a normal pace.
 - Android stops sending sensor data to apps in the background, so the Tracker stops counting steps if the screen turns off.
+- Android refreshes RSSI only every 3–5 s, so the Tracker's points are 2–4 m apart at a normal pace. When the signal holds steady, a point may repeat the previous value because the 3 s rule counts it as new; the app cannot tell a steady signal from a reading Android has not refreshed.
 - IDW does not model walls. Switch the heatmap off to see only the measured points.
 - Measurements stay in memory until exported; closing the app discards them.
 - Indoors the location comes mostly from Wi-Fi and cell towers. In testing it was accurate to ±6–10 m, and the fixes from a walk around an 8 m room all fell within a 3.5 m square: enough to show which building a survey was made in, not where in the room. A rooted or modified phone can still fake it.
