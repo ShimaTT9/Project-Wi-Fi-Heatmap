@@ -1,14 +1,18 @@
 import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:image_picker/image_picker.dart';
 import 'access_points.dart';
 import 'geotag.dart';
+import 'guide.dart';
 import 'heatmap.dart';
 import 'scale_tool.dart';
 import 'summary_sheet.dart';
+import 'survey_dialogs.dart';
+import 'survey_store.dart';
 import 'wifi_link.dart';
 
 class MapperPage extends StatefulWidget {
@@ -33,6 +37,12 @@ class _MapperPageState extends State<MapperPage> {
   double? _floorWidthMeters;
   TwoPointScale? _scalePick; // set while the scale's two points are placed
   String? _apFilter; // BSSID whose points the map shows; null shows every AP
+
+  // The saved survey on the map, and what it held when saved or opened
+  String? _surveyId;
+  String? _surveyName;
+  List<SignalPoint> _savedPoints = const [];
+  double? _savedWidth;
 
   final LinkSampler _sampler = LinkSampler();
   Timer? _pollTimer;
@@ -142,7 +152,68 @@ class _MapperPageState extends State<MapperPage> {
       _floorWidthMeters = null;
       _scalePick = null;
       _apFilter = null;
+      _surveyId = null;
+      _surveyName = null;
+      _savedPoints = const [];
+      _savedWidth = null;
     });
+  }
+
+  bool get _unsaved =>
+      _points.isNotEmpty &&
+      (!listEquals(_points, _savedPoints) || _floorWidthMeters != _savedWidth);
+
+  Future<void> _saveSurvey() async {
+    final saved = await saveSurvey(
+      context,
+      id: _surveyId,
+      name: _surveyName,
+      build: (name, savedAt) => Survey(
+        kind: SurveyKind.mapper,
+        name: name,
+        savedAt: savedAt,
+        floorPlan: _imageBytes!,
+        points: List.of(_points),
+        widthMeters: _floorWidthMeters,
+        showGrid: _showGrid,
+        showHeatmap: _showHeatmap,
+        measuredOnly: _measuredOnly,
+      ),
+    );
+    if (saved == null || !mounted) return;
+    setState(() {
+      _surveyId = saved.id;
+      _surveyName = saved.survey.name;
+      _savedPoints = saved.survey.points;
+      _savedWidth = saved.survey.widthMeters;
+    });
+    _snack('Saved "${saved.survey.name}"');
+  }
+
+  Future<void> _openSurvey() async {
+    final opened = await openSurvey(context, SurveyKind.mapper, unsaved: _unsaved);
+    if (opened == null || !mounted) return;
+    final s = opened.survey;
+    setState(() {
+      _imageBytes = s.floorPlan;
+      _imageSize = opened.planSize;
+      _points
+        ..clear()
+        ..addAll(s.points);
+      _measuring = null;
+      _floorWidthMeters = s.widthMeters;
+      _showGrid = s.showGrid;
+      _showHeatmap = s.showHeatmap;
+      _measuredOnly = s.measuredOnly;
+      _scalePick = null;
+      _apFilter = null;
+      _probe = null;
+      _surveyId = opened.id;
+      _surveyName = s.name;
+      _savedPoints = s.points;
+      _savedWidth = s.widthMeters;
+    });
+    _snack('Opened "${s.name}"');
   }
 
   // The AP filter, unless no point is left from that AP
@@ -290,6 +361,11 @@ class _MapperPageState extends State<MapperPage> {
               }),
             ),
           ],
+          SurveyMenuButton(
+            onSave: _imageBytes == null ? null : _saveSurvey,
+            onOpen: _openSurvey,
+            onGuide: () => openGuide(context, GuideTopic.mapper),
+          ),
         ],
       ),
       body: Column(
@@ -396,6 +472,17 @@ class _MapperPageState extends State<MapperPage> {
             const SizedBox(height: 8),
             Text('Tap the button below to import an image',
                 style: TextStyle(fontSize: 13, color: Colors.grey.shade400)),
+            const SizedBox(height: 12),
+            TextButton.icon(
+              onPressed: _openSurvey,
+              icon: const Icon(Icons.folder_open),
+              label: const Text('Open saved survey'),
+            ),
+            TextButton.icon(
+              onPressed: () => openGuide(context, GuideTopic.mapper),
+              icon: const Icon(Icons.help_outline),
+              label: const Text('How to use the Mapper'),
+            ),
             const SizedBox(height: 80),
           ],
         ),
