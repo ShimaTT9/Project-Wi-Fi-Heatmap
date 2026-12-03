@@ -38,6 +38,12 @@ It was developed as the senior project *Wireless Signal Strength Mapping and Dea
 - Walked path and heading arrow drawn on the plan. Tap your true position to correct drift; Undo removes the last point and the path walked since the point before it, and the position steps back there.
 - The AP chip and the arrow badges work as in the Mapper.
 
+### Guide and saved surveys
+
+- A welcome screen on the first launch explains the location permission before Android asks for it.
+- **?** on the Scanner and Speed Test tabs, and **How to use** in the **⋮** menu of the Mapper and Tracker, open a guide for that tab. Tapping a metric card on the Scanner explains what the value means.
+- **Save survey** in the **⋮** menu of the Mapper and Tracker stores the floor plan, scale and points under a name. **Open survey** lists the saved surveys, which can be opened, renamed or deleted, and which are still there after the app is closed.
+
 ### Summary and export
 
 - Average, strongest and weakest RSSI, and the share of the floor area in each quality band (in m² once the scale is set). With the measured-area layer on, the floor beyond the 3 m reach counts as Not measured in the summary and the reports, and the bands and Not measured add up to 100%.
@@ -205,6 +211,9 @@ lib/
 ├── mapper_page.dart        Wi-Fi Mapper (tap to measure)
 ├── track_mapper_page.dart  Wi-Fi Tracker (walk with PDR)
 ├── wifi_link.dart          Connected-link reader, channel and band helpers
+├── guide.dart              In-app guide, metric explanations and welcome screen
+├── survey_store.dart       Saving and reopening surveys (one ZIP each)
+├── survey_dialogs.dart     Save, open, rename and delete dialogs
 ├── signal_point.dart       Measurement model and spot measurement
 ├── access_points.dart      Per-AP summary, roaming points and the AP filter
 ├── mcs.dart                MCS estimator (802.11 rate formula)
@@ -251,15 +260,13 @@ flutter test
 
 ## Roadmap
 
-- In-app guide and explanations of each metric
-- Saving and reloading surveys
 - More map layers, such as link speed and access point coverage
 
 ## Acknowledgements
 
 - Speed-test endpoints: [Cloudflare Speed Test](https://speed.cloudflare.com)
 - PHY rate formula and MCS tables: IEEE Std 802.11-2024
-- Flutter packages: [wifi_scan](https://pub.dev/packages/wifi_scan), [network_info_plus](https://pub.dev/packages/network_info_plus), [permission_handler](https://pub.dev/packages/permission_handler), [image_picker](https://pub.dev/packages/image_picker), [flutter_compass](https://pub.dev/packages/flutter_compass), [sensors_plus](https://pub.dev/packages/sensors_plus), [gal](https://pub.dev/packages/gal), [share_plus](https://pub.dev/packages/share_plus)
+- Flutter packages: [wifi_scan](https://pub.dev/packages/wifi_scan), [network_info_plus](https://pub.dev/packages/network_info_plus), [permission_handler](https://pub.dev/packages/permission_handler), [image_picker](https://pub.dev/packages/image_picker), [flutter_compass](https://pub.dev/packages/flutter_compass), [sensors_plus](https://pub.dev/packages/sensors_plus), [gal](https://pub.dev/packages/gal), [share_plus](https://pub.dev/packages/share_plus), [path_provider](https://pub.dev/packages/path_provider)
 
 ## Author
 
