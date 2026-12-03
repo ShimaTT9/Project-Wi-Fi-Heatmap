@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'guide.dart';
 import 'stats.dart';
 
 enum _Phase { idle, ping, download, upload, done, error }
@@ -343,7 +344,11 @@ class _SpeedTestPageState extends State<SpeedTestPage> {
     final grey = Colors.grey.shade600;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Speed Test'), centerTitle: true),
+      appBar: AppBar(
+        title: const Text('Speed Test'),
+        centerTitle: true,
+        actions: const [GuideButton(GuideTopic.speed)],
+      ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
         child: Column(

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'guide.dart';
 import 'wifi_page.dart';
 import 'speed_test_page.dart';
 import 'mapper_page.dart';
@@ -38,10 +39,36 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   int _currentIndex = 0;
   bool _foreground = true;
 
+  // null until the first-launch check has finished
+  bool? _showWelcome;
+  WelcomeFlag? _welcomeFlag;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _checkFirstLaunch();
+  }
+
+  Future<void> _checkFirstLaunch() async {
+    var show = false;
+    try {
+      final flag = await WelcomeFlag.open().timeout(const Duration(seconds: 2));
+      _welcomeFlag = flag;
+      show = !await flag.seen;
+    } catch (_) {
+      // The flag cannot be read: go straight to the app
+    }
+    if (mounted) setState(() => _showWelcome = show);
+  }
+
+  Future<void> _closeWelcome() async {
+    setState(() => _showWelcome = false);
+    try {
+      await _welcomeFlag?.markSeen();
+    } catch (_) {
+      // Not saved: the welcome screen shows again on the next launch
+    }
   }
 
   @override
@@ -63,6 +90,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    // The tabs are built only after the welcome screen, so its note about the
+    // location permission comes before Android asks for it
+    final showWelcome = _showWelcome;
+    if (showWelcome == null) return const Scaffold();
+    if (showWelcome) return WelcomeScreen(onDone: _closeWelcome);
+
     return Scaffold(
       // IndexedStack keeps every tab's state; only the visible tab runs its
       // timers and sensors

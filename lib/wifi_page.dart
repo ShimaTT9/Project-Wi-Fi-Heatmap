@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:wifi_scan/wifi_scan.dart';
+import 'guide.dart';
 import 'mcs.dart';
 import 'wifi_link.dart';
 
@@ -475,6 +476,7 @@ class _WifiPageState extends State<WifiPage> {
       appBar: AppBar(
         title: const Text('Wi-Fi Scanner'),
         centerTitle: true,
+        actions: const [GuideButton(GuideTopic.scanner)],
       ),
       body: RefreshIndicator(
         onRefresh: _pullToRefresh,
@@ -557,6 +559,7 @@ class _WifiPageState extends State<WifiPage> {
                               subColor: _signalColor(rssi),
                               bgColor: const Color(0xFFEEF0FF),
                               textColor: purple,
+                              info: kRssiInfo,
                             ),
                           ),
                           const SizedBox(width: 12),
@@ -574,6 +577,7 @@ class _WifiPageState extends State<WifiPage> {
                               textColor: Colors.deepOrange.shade700,
                               sub2: _mcsDetails(),
                               sub2Color: Colors.orange.shade800,
+                              info: kMcsInfo,
                             ),
                           ),
                         ],
@@ -594,6 +598,7 @@ class _WifiPageState extends State<WifiPage> {
                               subColor: Colors.teal,
                               bgColor: const Color(0xFFE0F2F1),
                               textColor: Colors.teal.shade700,
+                              info: kChannelWidthInfo,
                             ),
                           ),
                           const SizedBox(width: 12),
@@ -611,6 +616,7 @@ class _WifiPageState extends State<WifiPage> {
                                     : Colors.grey.shade500,
                                 bgColor: const Color(0xFFF3E5F5),
                                 textColor: Colors.deepPurple.shade700,
+                                info: kUtilizationInfo,
                               );
                             }),
                           ),
@@ -747,23 +753,38 @@ class _WifiPageState extends State<WifiPage> {
     required Color subColor,
     required Color bgColor,
     required Color textColor,
+    required MetricInfo info, // shown when the card is tapped
     String? sub2,
     Color? sub2Color,
   }) =>
-      Container(
-        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
-        decoration: BoxDecoration(color: bgColor, borderRadius: BorderRadius.circular(12)),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(label, style: const TextStyle(fontSize: 11, color: Colors.grey)),
-            const SizedBox(height: 4),
-            Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: textColor)),
-            if (sub.isNotEmpty)
-              Text(sub, style: TextStyle(fontSize: 11, color: subColor, fontWeight: FontWeight.w600)),
-            if (sub2 != null && sub2.isNotEmpty)
-              Text(sub2, style: TextStyle(fontSize: 11, color: sub2Color ?? subColor, fontWeight: FontWeight.w600)),
-          ],
+      Material(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => showMetricInfo(context, info),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(label, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                    ),
+                    Icon(Icons.info_outline, size: 14, color: Colors.grey.shade500),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: textColor)),
+                if (sub.isNotEmpty)
+                  Text(sub, style: TextStyle(fontSize: 11, color: subColor, fontWeight: FontWeight.w600)),
+                if (sub2 != null && sub2.isNotEmpty)
+                  Text(sub2, style: TextStyle(fontSize: 11, color: sub2Color ?? subColor, fontWeight: FontWeight.w600)),
+              ],
+            ),
+          ),
         ),
       );
 }
