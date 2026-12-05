@@ -241,7 +241,7 @@ flutter analyze
 flutter test
 ```
 
-115 unit tests cover the MCS estimator, step detection, the floor plan scale, spot measurement, the Tracker's choice of new readings, the measured-area reach, the access point table and roaming, link parsing and the channel plan, statistics, the summary, CSV export, PNG rendering, the EXIF GPS tags (read back with an independent parser), the PDF report and the ZIP. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
+146 unit tests cover the MCS estimator, step detection, the floor plan scale, spot measurement, the Tracker's choice of new readings, the measured-area reach, the access point table and roaming, link parsing and the channel plan, statistics, the summary, CSV export, PNG rendering, the EXIF GPS tags (read back with an independent parser), the PDF report and the ZIP. Behaviour that depends on Wi-Fi hardware and sensors is checked on a physical device. The GitLab pipeline includes SAST and secret detection.
 
 ## Known limitations
 
