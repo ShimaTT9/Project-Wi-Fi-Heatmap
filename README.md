@@ -253,7 +253,7 @@ flutter test
 - Android stops sending sensor data to apps in the background, so the Tracker stops counting steps if the screen turns off.
 - Android refreshes RSSI only every 3–5 s, so the Tracker's points are 2–4 m apart at a normal pace. When the signal holds steady, a point may repeat the previous value because the 3 s rule counts it as new; the app cannot tell a steady signal from a reading Android has not refreshed.
 - IDW does not model walls. Switch the heatmap off to see only the measured points.
-- Measurements stay in memory until exported; closing the app discards them.
+- Unsaved measurements are lost when the app is closed; use **Save survey** to keep them.
 - Indoors the location comes mostly from Wi-Fi and cell towers. In testing it was accurate to ±6–10 m, and the fixes from a walk around an 8 m room all fell within a 3.5 m square: enough to show which building a survey was made in, not where in the room. A rooted or modified phone can still fake it.
 - Saving files to Downloads needs Android 10 or later; on older versions use Share.
 - The PDF uses the built-in PDF fonts, so characters outside Latin-1, such as a Thai SSID, show as "?" in its table. The report image on the first page shows them correctly.
