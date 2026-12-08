@@ -177,7 +177,7 @@ Future<double?> askTwoPointWidth(
 
 // Asks for the floor plan's real-world width, which turns the grid into metres.
 // Returns null if cancelled or invalid.
-Future<double?> askFloorWidthMeters(BuildContext context, double? current) => _askNumber(
+Future<double?> askFloorWidthMeters(BuildContext context, double? current) => askNumber(
       context,
       title: 'Set Floor Plan Scale',
       label: 'Real-world width (meters)',
@@ -186,7 +186,7 @@ Future<double?> askFloorWidthMeters(BuildContext context, double? current) => _a
     );
 
 // Asks for the real distance between the two marked ends
-Future<double?> askScaleDistanceMeters(BuildContext context) => _askNumber(
+Future<double?> askScaleDistanceMeters(BuildContext context) => askNumber(
       context,
       title: 'Distance Between the Ends',
       label: 'Real distance (meters)',
@@ -196,7 +196,7 @@ Future<double?> askScaleDistanceMeters(BuildContext context) => _askNumber(
 // Asks how many centimetres one image pixel stands for and returns the plan's
 // width in metres; null if cancelled or invalid
 Future<double?> askPixelScaleWidth(BuildContext context, double imageWidthPx) async {
-  final cm = await _askNumber(
+  final cm = await askNumber(
     context,
     title: 'Plan Drawn to Scale',
     label: '1 pixel equals (cm)',
@@ -207,7 +207,9 @@ Future<double?> askPixelScaleWidth(BuildContext context, double imageWidthPx) as
   return cm == null ? null : planWidthFromPixelScale(imageWidthPx, cm);
 }
 
-Future<double?> _askNumber(
+// Asks for a number above zero; null if cancelled or invalid. The stride
+// dialogs use it too.
+Future<double?> askNumber(
   BuildContext context, {
   required String title,
   required String label,
@@ -238,12 +240,20 @@ Future<double?> _askNumber(
   return result != null && result > 0 ? result : null;
 }
 
-// Instructions shown above the plan while the ends are being placed
+// Instructions shown above the plan while the ends are being placed, or while
+// the Tracker counts the steps of a stride walk
 class ScaleModeBar extends StatelessWidget {
   final String text;
+  final IconData icon;
   final VoidCallback onCancel;
-  final VoidCallback? onDone; // shown once both ends are placed
-  const ScaleModeBar({super.key, required this.text, required this.onCancel, this.onDone});
+  final VoidCallback? onDone; // shown once both ends are placed, or enough steps are counted
+  const ScaleModeBar({
+    super.key,
+    required this.text,
+    required this.onCancel,
+    this.onDone,
+    this.icon = Icons.straighten,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -253,7 +263,7 @@ class ScaleModeBar extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 4, 4, 4),
       child: Row(
         children: [
-          Icon(Icons.straighten, size: 18, color: Colors.deepOrange.shade700),
+          Icon(icon, size: 18, color: Colors.deepOrange.shade700),
           const SizedBox(width: 8),
           Expanded(
             child: Text(text, style: TextStyle(fontSize: 13, color: Colors.deepOrange.shade900)),

@@ -15,6 +15,7 @@ import 'guide.dart';
 import 'heatmap.dart';
 import 'scale_tool.dart';
 import 'step_detector.dart';
+import 'stride.dart';
 import 'summary_sheet.dart';
 import 'survey_dialogs.dart';
 import 'survey_store.dart';
@@ -44,7 +45,9 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   double? _floorWidthMeters;
   TwoPointScale? _scalePick; // set while the scale's two points are placed
   String? _apFilter; // BSSID whose points the map shows; null shows every AP
-  final double _strideMeters = 0.75;
+  double _strideMeters = kDefaultStride;
+  StrideStore? _strideStore; // null until opened, or if the phone has no storage
+  StrideWalk? _strideWalk; // set while a stride calibration walk counts steps
   bool _settingStart = false;
   bool _tracking = false;
   Offset? _currentPos; // live PDR-estimated position, relative 0–1 coords
@@ -83,6 +86,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   void initState() {
     super.initState();
     _updateSensors();
+    _loadStride();
   }
 
   @override
@@ -97,6 +101,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     _compassSub?.cancel();
     _accelSub?.cancel();
     _gyroSub?.cancel();
+    _strideWalk?.stop();
     _geo.stop();
     super.dispose();
   }
@@ -355,6 +360,109 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
         duration: Duration(seconds: 2),
       ),
     );
+  }
+
+  // The stride set earlier on this phone, if any
+  Future<void> _loadStride() async {
+    try {
+      final store = await StrideStore.open();
+      _strideStore = store;
+      final saved = await store.read();
+      // Not during a walk: the distance shown so far used the default
+      if (saved != null && mounted && !_tracking) setState(() => _strideMeters = saved);
+    } catch (_) {
+      // No storage: the stride is not kept between launches
+    }
+  }
+
+  Future<void> _setStride() async {
+    if (_tracking) {
+      _snack('Stop walking before changing the stride');
+      return;
+    }
+    final method = await askStrideMethod(context, _strideMeters);
+    if (method == null || !mounted) return;
+    switch (method) {
+      case StrideMethod.walk:
+        _startStrideWalk();
+      case StrideMethod.type:
+        final meters = await askStrideMeters(context, _strideMeters);
+        if (meters == null || !mounted) return;
+        if (!isWalkingStride(meters)) {
+          _snack('A stride is between ${strideLabel(kMinStride)} and ${strideLabel(kMaxStride)}');
+          return;
+        }
+        _useStride(meters, 'Stride set to ${strideLabel(meters)}');
+      case StrideMethod.reset:
+        _useStride(kDefaultStride, 'Stride back to the default ${strideLabel(kDefaultStride)}');
+    }
+  }
+
+  void _useStride(double meters, String message) {
+    setState(() => _strideMeters = meters);
+    _snack(message);
+    unawaited(_keepStride(meters));
+  }
+
+  Future<void> _keepStride(double meters) async {
+    final store = _strideStore;
+    if (store == null) return;
+    try {
+      if (meters == kDefaultStride) {
+        await store.clear();
+      } else {
+        await store.write(meters);
+      }
+    } catch (_) {
+      // Not saved: this stride lasts until the app closes
+    }
+  }
+
+  // Counts steps until the user stops at the end of a stretch of known length
+  void _startStrideWalk() {
+    final walk = StrideWalk();
+    setState(() {
+      _strideWalk = walk;
+      _settingStart = false;
+      _scalePick = null;
+    });
+    walk.start(
+      onChange: () {
+        if (mounted && _strideWalk == walk) setState(() {});
+      },
+      onError: () {
+        if (!mounted || _strideWalk != walk) return;
+        setState(() => _strideWalk = null);
+        _snack('Accelerometer not available on this device');
+      },
+    );
+  }
+
+  void _cancelStrideWalk() {
+    _strideWalk?.stop();
+    setState(() => _strideWalk = null);
+  }
+
+  Future<void> _finishStrideWalk() async {
+    final walk = _strideWalk;
+    if (walk == null) return;
+    walk.stop();
+    setState(() => _strideWalk = null);
+    final walked = await askStrideWalk(context, walk.steps);
+    if (walked == null || !mounted) return;
+    final (:meters, :steps) = walked;
+    if (steps < kMinStrideSteps) {
+      _snack('Walk at least $kMinStrideSteps steps to set the stride');
+      return;
+    }
+    final stride = strideFromWalk(meters, steps);
+    if (stride == null) {
+      _snack('${strideLabel(meters / steps)} per step is not a walking stride. '
+          'Walk the stretch again.');
+      return;
+    }
+    _useStride(stride,
+        'Stride set to ${strideLabel(stride)}: $steps steps over ${meters.toStringAsFixed(1)} m');
   }
 
   void _toggleWalking() {
@@ -655,6 +763,14 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
               onDone: _scalePick!.complete && !_scalePick!.dragging ? _finishScale : null,
             ),
 
+          if (_strideWalk != null)
+            ScaleModeBar(
+              icon: Icons.directions_walk,
+              text: strideWalkInstruction(_strideWalk!.steps, shaking: _strideWalk!.detector.shaking),
+              onCancel: _cancelStrideWalk,
+              onDone: _strideWalk!.steps >= kMinStrideSteps ? _finishStrideWalk : null,
+            ),
+
           if (_imageBytes != null)
             MapLayerBar(
               showGrid: _showGrid,
@@ -680,7 +796,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
           if (_imageBytes != null)
             HeatmapLegend(
               trailing: FilledButton.icon(
-                onPressed: _toggleWalking,
+                // The stride walk uses the step sensors until it ends
+                onPressed: _strideWalk == null ? _toggleWalking : null,
                 style: FilledButton.styleFrom(
                   backgroundColor: _tracking ? Colors.red : null,
                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -716,8 +833,9 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     return '$rssi — set up, then Start Walking';
   }
 
-  // ── Indoor PDR setup controls: scale, start point, heading calibration ────
+  // ── Indoor PDR setup controls: scale, start point, heading, stride ───────
 
+  // While a stride walk counts steps, only its own bar takes input
   Widget _buildTrackingControls() => Container(
         width: double.infinity,
         color: Colors.grey.shade50,
@@ -731,19 +849,26 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
               label: Text(_floorWidthMeters != null
                   ? 'Scale: ${_floorWidthMeters!.toStringAsFixed(1)} m wide'
                   : 'Set Scale'),
-              onPressed: _setScale,
+              onPressed: _strideWalk == null ? _setScale : null,
             ),
             ActionChip(
               avatar: Icon(_settingStart ? Icons.check_circle : Icons.pin_drop, size: 16),
               label: Text(_settingStart
                   ? 'Tap floor plan...'
                   : (_currentPos != null ? 'Start set' : 'Set Start')),
-              onPressed: _toggleSetStart,
+              onPressed: _strideWalk == null ? _toggleSetStart : null,
             ),
             ActionChip(
               avatar: const Icon(Icons.explore, size: 16),
               label: Text(_headingOffsetDeg != null ? 'Heading set' : 'Calibrate Heading'),
-              onPressed: _calibrateHeading,
+              onPressed: _strideWalk == null ? _calibrateHeading : null,
+            ),
+            ActionChip(
+              avatar: const Icon(Icons.directions_walk, size: 16),
+              label: Text(_strideWalk == null
+                  ? 'Stride: ${strideLabel(_strideMeters)}'
+                  : 'Stride: counting...'),
+              onPressed: _strideWalk == null ? _setStride : null,
             ),
             GpsChip(geo: _geo),
           ],

@@ -33,7 +33,8 @@ It was developed as the senior project *Wireless Signal Strength Mapping and Dea
 
 ### Wi-Fi Tracker
 
-- Records RSSI automatically while you walk, without GPS: step detection from the accelerometer and gyroscope, and the compass heading, move the position 0.75 m per step.
+- Records RSSI automatically while you walk, without GPS: step detection from the accelerometer and gyroscope, and the compass heading, move the position one stride per step.
+- **Stride:** 0.75 m until you set your own with the Stride chip, either by walking a straight stretch of known length (stride = distance ÷ steps counted, with the same step detector the walk uses; the user can correct the count before saving) or by typing it. The stride is kept on the phone, not in a survey, and must be between 0.30 and 1.20 m.
 - A step records a point only when a new RSSI reading has come in since the last point, so no two points share one reading. The position still moves on every step.
 - Walked path and heading arrow drawn on the plan. Tap your true position to correct drift: the correction is spread back along the path walked since the start or the last correction, in proportion to the distance walked, and the points on it move too. Undo removes the last point and the path walked since the point before it, and the position steps back there.
 - The AP chip and the arrow badges work as in the Mapper.
@@ -109,6 +110,7 @@ On first launch, allow the location permission and keep Location turned on. Andr
 1. Import a floor plan and set its scale as in the Mapper (required for walking).
 2. Tap **Set Start**, then tap your position on the plan.
 3. Face the direction that is "up" on the plan and tap **Calibrate Heading**.
+   Optional: tap **Stride**, choose **Walk a known distance**, walk a measured straight stretch (10 m or more), tap **Done** and enter the distance. The steps start at the app's count; change them if your own count differs.
 4. Tap **Start Walking** and hold the phone flat in front of you, pointing where you walk. Keep the screen on.
 5. Tap your true position whenever the marker drifts. Tap **Stop Walking**, then open the summary.
 
@@ -176,7 +178,7 @@ for every candidate generation, channel width, guard interval, one or two spatia
 
 **Tracker points** (`lib/signal_point.dart`). The Tracker reads RSSI every 0.5 s while walking. A reading counts as new when its value or access point changes, when the phone reconnects, or when it has stayed the same for 3 s since the last point. A step takes the newest reading if it is new, and records it as a point; otherwise the step only moves the position. Because Android refreshes RSSI every 3–5 s, this gives roughly one point per 4–6 steps.
 
-**Pedestrian dead reckoning** (`lib/step_detector.dart`, `lib/track_mapper_page.dart`). A complementary filter keeps track of which way is up: the gyroscope turns the estimate as the phone turns (du/dt = u × ω) and the accelerometer pulls it back towards gravity (α = 0.02). The acceleration along that axis is smoothed (EMA, α = 0.3) and a slow gravity baseline (α = 0.02) is subtracted. A step counts when the difference rises above 0.9 m/s², at least 400 ms after the previous step. Once the walker keeps a steady pace, the gap must also be at least half the usual interval (the median of the last three), so a stumble right after a step does not count twice. While the phone rotates faster than 1.5 rad/s or accelerates by more than 8 m/s², and for 1 s afterwards, no steps count. Each step moves the position by L = 0.75 m along θ, the compass heading minus the calibration offset: Δx = L·sin θ / W and Δy = −L·cos θ / H, where W and H are the plan's width and height in metres.
+**Pedestrian dead reckoning** (`lib/step_detector.dart`, `lib/track_mapper_page.dart`). A complementary filter keeps track of which way is up: the gyroscope turns the estimate as the phone turns (du/dt = u × ω) and the accelerometer pulls it back towards gravity (α = 0.02). The acceleration along that axis is smoothed (EMA, α = 0.3) and a slow gravity baseline (α = 0.02) is subtracted. A step counts when the difference rises above 0.9 m/s², at least 400 ms after the previous step. Once the walker keeps a steady pace, the gap must also be at least half the usual interval (the median of the last three), so a stumble right after a step does not count twice. While the phone rotates faster than 1.5 rad/s or accelerates by more than 8 m/s², and for 1 s afterwards, no steps count. Each step moves the position by the stride L (0.75 m, or the user's own from `lib/stride.dart`: L = d / n for n steps counted over a measured d metres) along θ, the compass heading minus the calibration offset: Δx = L·sin θ / W and Δy = −L·cos θ / H, where W and H are the plan's width and height in metres.
 
 **Battery.** Only the visible tab runs its timers and sensors. Everything pauses while the app is in the background, except a Tracker walk in progress.
 
@@ -248,7 +250,7 @@ flutter test
 - Android lets a foreground app start only 4 Wi-Fi scans in 2 minutes. The app requests a scan every 30 s; between scans the list shows the latest results.
 - Channel utilization and the negotiated Wi-Fi standard need Android 11, and utilization appears only for access points that broadcast the BSS Load element.
 - The MCS is an estimate: some link speeds fit more than one combination, such as 390 Mbps at 80 MHz.
-- PDR error grows with the distance walked: the stride is fixed at 0.75 m and steel or electronics can bend the compass. The phone must point in the walking direction; tap the true position to correct drift.
+- PDR error grows with the distance walked: every step counts as one stride, although steps shorten at turns and when slowing down, and steel or electronics can bend the compass. The phone must point in the walking direction; tap the true position to correct drift.
 - Steps are recognised by the phone's up-and-down motion, so stamping in place at a walking rhythm counts as walking. Running moves the phone as hard as shaking does and is not counted; walk at a normal pace.
 - Android stops sending sensor data to apps in the background, so the Tracker stops counting steps if the screen turns off.
 - Android refreshes RSSI only every 3–5 s, so the Tracker's points are 2–4 m apart at a normal pace. When the signal holds steady, a point may repeat the previous value because the 3 s rule counts it as new; the app cannot tell a steady signal from a reading Android has not refreshed.

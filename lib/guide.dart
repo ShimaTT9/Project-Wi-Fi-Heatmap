@@ -522,8 +522,8 @@ const List<GuideBlock> _mapper = [
 
 const List<GuideBlock> _tracker = [
   GuideText('The Tracker measures while you walk. It counts your steps with the motion '
-      'sensors, reads your direction from the compass, and moves your position 0.75 m for '
-      'each step. GPS is not used for the position.'),
+      'sensors, reads your direction from the compass, and moves your position one stride for '
+      'each step: 0.75 m, or your own stride once you set it. GPS is not used for the position.'),
   GuideHeading('Steps'),
   GuideSteps([
     'Tap **Import Floor Plan**, then **Set Scale**. The Tracker needs the scale to turn your '
@@ -531,6 +531,11 @@ const List<GuideBlock> _tracker = [
     'Tap **Set Start**, then tap the spot on the plan where you are standing.',
     'Hold the phone flat and face the direction that is up on the plan. Tap **Calibrate '
         'Heading**.',
+    'Optional: tap **Stride** to use the length of your own step. Choose **Walk a known '
+        'distance**, walk a straight stretch you know the length of, such as 10 m of corridor, '
+        'then tap **Done** and enter the distance. If you counted a different number of steps '
+        'than the app, change the steps too. The stride stays on this phone until you '
+        'change it.',
     'Tap **Start Walking**. Hold the phone flat in front of you, pointing the way you walk. '
         'Walk at a normal pace and keep the screen on.',
     'When the marker drifts away from where you really are, tap your true position on the '
@@ -553,8 +558,8 @@ const List<GuideBlock> _tracker = [
     'The position drifts more the further you walk. Steel furniture, lifts and electronics '
         'bend the compass. Tap your true position to correct it, or calibrate the heading '
         'again.',
-    'The step length is fixed at 0.75 m. If your steps are shorter or longer, the path on '
-        'the plan comes out too long or too short.',
+    'Every step moves the marker by the same stride. Steps that are shorter or longer, such '
+        'as when you turn or slow down, make the path too long or too short.',
     'The phone must point the way you walk. Walking sideways, or with the phone in a '
         'pocket, gives a wrong path.',
     'If the screen turns off, Android stops the sensors and the steps stop counting.',
