@@ -274,10 +274,13 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   // The AP filter, unless no point is left from that AP
   String? get _shownAp => _points.any((p) => p.bssid == _apFilter) ? _apFilter : null;
 
+  // Drops older messages still waiting, so the one shown matches the last action
   void _snack(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+      );
   }
 
   // The real-world width also converts step displacement (meters) into
@@ -527,7 +530,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     final steps = last - from;
     _snack(steps == 0
         ? 'Position moved ${metres.toStringAsFixed(1)} m'
-        : 'Drift corrected by ${metres.toStringAsFixed(1)} m: the last $steps steps '
+        : 'Drift corrected by ${metres.toStringAsFixed(1)} m: '
+            '${steps == 1 ? 'the last step' : 'the last $steps steps'} '
             'and $movedPoints dot${movedPoints == 1 ? '' : 's'} moved with it');
   }
 
@@ -703,7 +707,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     final rssi = 'RSSI: ${link.rssi} dBm${link.bssid == null ? '' : ' · AP …${shortBssid(link.bssid!)}'}';
     if (_tracking) {
       final distance = _sessionSteps * _strideMeters;
-      final walked = '$_sessionSteps steps (${distance.toStringAsFixed(1)} m)';
+      final walked = '$_sessionSteps step${_sessionSteps == 1 ? '' : 's'} '
+          '(${distance.toStringAsFixed(1)} m)';
       if (_shaking) return '$rssi — Moving too fast, steps paused · $walked';
       final ignored = _ignoredSteps == 0 ? '' : ' · $_ignoredSteps ignored (shaking)';
       return '$rssi — Walking: $walked$ignored';
