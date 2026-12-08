@@ -87,6 +87,24 @@ void main() {
       expect(s.widthMeters, isNull);
     });
 
+    test('a Tracker survey after Set Start again opens: the earlier dots hang on the start', () {
+      // Set Start leaves a one-vertex path and points every earlier dot at it
+      final restarted = Survey(
+        kind: SurveyKind.tracker,
+        name: 'Second walk',
+        savedAt: t0,
+        floorPlan: plan,
+        points: [full, bare],
+        path: const [Offset(0.6, 0.4)],
+        pointPathIndex: const [0, 0],
+        position: const Offset(0.6, 0.4),
+      );
+      final s = decodeSurvey(encodeSurvey(restarted));
+      expect(s.points, [full, bare]);
+      expect(s.path, const [Offset(0.6, 0.4)]);
+      expect(s.pointPathIndex, [0, 0]);
+    });
+
     test('bytes that are not a survey are refused', () {
       expect(() => decodeSurvey(Uint8List.fromList([1, 2, 3, 4])), throwsFormatException);
       expect(() => decodeSurvey(zipOf({'format': 'something-else', 'version': 1})),

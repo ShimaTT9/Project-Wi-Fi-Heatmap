@@ -9,6 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:flutter_compass/flutter_compass.dart';
 import 'package:sensors_plus/sensors_plus.dart';
 import 'access_points.dart';
+import 'drift_correction.dart';
 import 'geotag.dart';
 import 'guide.dart';
 import 'heatmap.dart';
@@ -48,6 +49,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   bool _tracking = false;
   Offset? _currentPos; // live PDR-estimated position, relative 0–1 coords
   final List<Offset> _path = [];
+  // Path indexes of positions known to be right: the start and each drift
+  // correction. A correction is spread back to the latest of them.
+  final List<int> _fixes = [];
+  // Index in _points of the first point on the current path. Points before it
+  // were recorded on a path that Set Start replaced, so corrections leave them.
+  int _firstPathPoint = 0;
   double? _rawHeadingDeg;
   double? _headingOffsetDeg;
   int _sessionSteps = 0;
@@ -173,6 +180,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       _floorWidthMeters = null;
       _currentPos = null;
       _path.clear();
+      _fixes.clear();
+      _firstPathPoint = 0;
       _headingOffsetDeg = null;
       _settingStart = false;
       _scalePick = null;
@@ -238,6 +247,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       _path
         ..clear()
         ..addAll(s.path);
+      // A saved survey does not keep its corrections, so the walk counts as
+      // right up to where it ended, and its points stay where they are
+      _fixes
+        ..clear()
+        ..addAll([if (s.path.isNotEmpty) s.path.length - 1]);
+      _firstPathPoint = s.points.length;
       _currentPos = s.position;
       _headingOffsetDeg = s.headingOffsetDeg;
       _floorWidthMeters = s.widthMeters;
@@ -455,17 +470,65 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
         _path
           ..clear()
           ..add(rel);
+        // Dots from before stay on the map, but the path they were on is
+        // gone. They now hang on the new start, so every index stays inside
+        // the path: Undo still works and the survey can be saved and opened.
+        _pointPathIndex.fillRange(0, _pointPathIndex.length, 0);
+        _fixes
+          ..clear()
+          ..add(0);
+        _firstPathPoint = _points.length;
         _settingStart = false;
       });
       return;
     }
 
-    if (_tracking) {
-      setState(() {
-        _currentPos = rel;
-        _path.add(rel);
-      });
+    if (_tracking) _correctDrift(rel);
+  }
+
+  // A tap while walking marks where the user really is. The error built up
+  // over the whole stretch since the last known position, so the correction
+  // is spread back along it and the points on it move too
+  // (see spreadDriftCorrection).
+  void _correctDrift(Offset target) {
+    final size = _imageSize;
+    if (_path.isEmpty || size == null) return;
+    final last = _path.length - 1;
+    // Tapping again before walking on refines the same stretch
+    final from = _fixes.lastWhere((i) => i < last, orElse: () => last);
+    final aspect = size.height / size.width;
+    final fix = spreadDriftCorrection(
+      path: _path,
+      points: _points,
+      pointPathIndex: _pointPathIndex,
+      from: from,
+      target: target,
+      aspect: aspect,
+      firstPoint: _firstPathPoint,
+    );
+    var movedPoints = 0;
+    for (var i = 0; i < _points.length; i++) {
+      if (fix.points[i] != _points[i]) movedPoints++;
     }
+    final shift = target - _path[last];
+    final width = _floorWidthMeters;
+    setState(() {
+      _path
+        ..clear()
+        ..addAll(fix.path);
+      _points
+        ..clear()
+        ..addAll(fix.points);
+      _currentPos = fix.path.last;
+      if (_fixes.isEmpty || _fixes.last != last) _fixes.add(last);
+    });
+    if (width == null) return;
+    final metres = sqrt(pow(shift.dx * width, 2) + pow(shift.dy * width * aspect, 2));
+    final steps = last - from;
+    _snack(steps == 0
+        ? 'Position moved ${metres.toStringAsFixed(1)} m'
+        : 'Drift corrected by ${metres.toStringAsFixed(1)} m: the last $steps steps '
+            'and $movedPoints dot${movedPoints == 1 ? '' : 's'} moved with it');
   }
 
   // Removes the last point together with the path walked since the point
@@ -479,6 +542,10 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
       final keep = _pointPathIndex.isEmpty ? 1 : _pointPathIndex.last + 1;
       _path.removeRange(min(keep, _path.length), _path.length);
       if (_path.isNotEmpty) _currentPos = _path.last;
+      // Corrections on the removed part go with it
+      _fixes.removeWhere((i) => i >= _path.length);
+      if (_fixes.isEmpty && _path.isNotEmpty) _fixes.add(_path.length - 1);
+      _firstPathPoint = min(_firstPathPoint, _points.length);
     });
   }
 
@@ -530,7 +597,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                 _points.clear();
                 _pointPathIndex.clear();
                 _path.clear();
-                if (_currentPos != null) _path.add(_currentPos!);
+                _fixes.clear();
+                _firstPathPoint = 0;
+                if (_currentPos != null) {
+                  _path.add(_currentPos!);
+                  _fixes.add(0);
+                }
               }),
             ),
           ],

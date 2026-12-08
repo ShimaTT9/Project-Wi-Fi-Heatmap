@@ -70,6 +70,23 @@ class SignalPoint {
     );
   }
 
+  /// The same measurement at another spot on the plan, as when a drift
+  /// correction moves a Tracker point.
+  SignalPoint movedTo(double x, double y) => SignalPoint(
+        x,
+        y,
+        rssi,
+        time: time,
+        ssid: ssid,
+        bssid: bssid,
+        frequencyMhz: frequencyMhz,
+        linkMbps: linkMbps,
+        readings: readings,
+        rssiMin: rssiMin,
+        rssiMax: rssiMax,
+        geo: geo,
+      );
+
   @override
   bool operator ==(Object other) =>
       other is SignalPoint &&

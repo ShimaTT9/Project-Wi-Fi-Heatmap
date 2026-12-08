@@ -534,7 +534,8 @@ const List<GuideBlock> _tracker = [
     'Tap **Start Walking**. Hold the phone flat in front of you, pointing the way you walk. '
         'Walk at a normal pace and keep the screen on.',
     'When the marker drifts away from where you really are, tap your true position on the '
-        'plan.',
+        'plan. The path and the dots since the start, or since your last tap, move with it: '
+        'the further along the path, the more they move.',
     'Tap **Stop Walking**, then open the summary with the chart icon at the top.',
   ]),
   GuideHeading('While you walk'),

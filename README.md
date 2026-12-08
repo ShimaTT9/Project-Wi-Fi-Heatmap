@@ -35,7 +35,7 @@ It was developed as the senior project *Wireless Signal Strength Mapping and Dea
 
 - Records RSSI automatically while you walk, without GPS: step detection from the accelerometer and gyroscope, and the compass heading, move the position 0.75 m per step.
 - A step records a point only when a new RSSI reading has come in since the last point, so no two points share one reading. The position still moves on every step.
-- Walked path and heading arrow drawn on the plan. Tap your true position to correct drift; Undo removes the last point and the path walked since the point before it, and the position steps back there.
+- Walked path and heading arrow drawn on the plan. Tap your true position to correct drift: the correction is spread back along the path walked since the start or the last correction, in proportion to the distance walked, and the points on it move too. Undo removes the last point and the path walked since the point before it, and the position steps back there.
 - The AP chip and the arrow badges work as in the Mapper.
 
 ### Guide and saved surveys
