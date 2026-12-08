@@ -739,10 +739,15 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                   size: 18,
                 ),
                 const SizedBox(width: 8),
+                // Signal on one line and the walk on its own line, each kept to
+                // a single line, so the plan below never moves while walking
                 Expanded(
-                  child: Text(
-                    _statusText(),
-                    style: TextStyle(fontSize: 13, color: Colors.grey.shade700),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _statusLine(_signalText()),
+                      if (_imageBytes != null) _statusLine(_walkText()),
+                    ],
                   ),
                 ),
                 Text(
@@ -818,19 +823,42 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
     );
   }
 
-  String _statusText() {
+  // One line of the status bar. Text too long for the width is shrunk rather
+  // than wrapped, and the hidden "Ag" holds the line at full height while it
+  // is, so the bar never changes height.
+  Widget _statusLine(String text) {
+    final style = TextStyle(fontSize: 13, color: Colors.grey.shade700);
+    return SizedBox(
+      width: double.infinity,
+      child: Stack(
+        children: [
+          Opacity(opacity: 0, child: Text('Ag', style: style)),
+          Positioned.fill(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(text, maxLines: 1, softWrap: false, style: style),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _signalText() {
     final link = _link;
     if (link == null) return 'No Wi-Fi signal detected';
-    final rssi = 'RSSI: ${link.rssi} dBm${link.bssid == null ? '' : ' · AP …${shortBssid(link.bssid!)}'}';
-    if (_tracking) {
-      final distance = _sessionSteps * _strideMeters;
-      final walked = '$_sessionSteps step${_sessionSteps == 1 ? '' : 's'} '
-          '(${distance.toStringAsFixed(1)} m)';
-      if (_shaking) return '$rssi — Moving too fast, steps paused · $walked';
-      final ignored = _ignoredSteps == 0 ? '' : ' · $_ignoredSteps ignored (shaking)';
-      return '$rssi — Walking: $walked$ignored';
-    }
-    return '$rssi — set up, then Start Walking';
+    return 'RSSI: ${link.rssi} dBm${link.bssid == null ? '' : ' · AP …${shortBssid(link.bssid!)}'}';
+  }
+
+  String _walkText() {
+    if (!_tracking) return 'Set up, then Start Walking';
+    final distance = _sessionSteps * _strideMeters;
+    final walked = '$_sessionSteps step${_sessionSteps == 1 ? '' : 's'} '
+        '(${distance.toStringAsFixed(1)} m)';
+    if (_shaking) return 'Moving too fast, steps paused · $walked';
+    final ignored = _ignoredSteps == 0 ? '' : ' · $_ignoredSteps ignored (shaking)';
+    return 'Walking: $walked$ignored';
   }
 
   // ── Indoor PDR setup controls: scale, start point, heading, stride ───────
