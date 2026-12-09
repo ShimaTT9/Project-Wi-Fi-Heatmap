@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'mcs.dart';
 import 'signal_point.dart';
 
 export 'signal_point.dart';
@@ -24,14 +25,19 @@ const List<(double, Color)> _colorStops = [
 ];
 
 // FR-13: continuous scale — dead zone (< −75 dBm) falls in the red range
-Color rssiColor(double rssi) {
-  final v = rssi.clamp(kRssiWeak, kRssiStrong);
-  for (var i = 0; i < _colorStops.length - 1; i++) {
-    final (hi, cHi) = _colorStops[i];
-    final (lo, cLo) = _colorStops[i + 1];
-    if (v >= lo) return Color.lerp(cLo, cHi, (v - lo) / (hi - lo))!;
+Color rssiColor(double rssi) => _scaleColor(_colorStops, rssi);
+
+// Colour of `value` on a scale of (value, colour) stops, best value first.
+// With `log`, the colours change evenly per ratio instead of per unit.
+Color _scaleColor(List<(double, Color)> stops, double value, {bool logScale = false}) {
+  double t(double v) => logScale ? log(v) : v;
+  final v = t(value.clamp(stops.last.$1, stops.first.$1));
+  for (var i = 0; i < stops.length - 1; i++) {
+    final (hi, cHi) = stops[i];
+    final (lo, cLo) = stops[i + 1];
+    if (v >= t(lo)) return Color.lerp(cLo, cHi, (v - t(lo)) / (t(hi) - t(lo)))!;
   }
-  return _colorStops.last.$2;
+  return stops.last.$2;
 }
 
 // Quality bands, strongest first: (name, lowest dBm in the band)
@@ -46,12 +52,143 @@ int qualityBand(double rssi) => kQualityBands.indexWhere((b) => rssi >= b.$2);
 
 String rssiQuality(double rssi) => kQualityBands[qualityBand(rssi)].$1;
 
-final LinearGradient rssiLegendGradient = LinearGradient(
-  colors: [for (final (_, c) in _colorStops) c],
-  stops: [
-    for (final (v, _) in _colorStops) (kRssiStrong - v) / (kRssiStrong - kRssiWeak),
-  ],
-);
+final LinearGradient rssiLegendGradient = MapMetric.signal.gradient;
+
+// ── Map layers: signal, link speed, MCS ──────────────────────────────────────
+// The heatmap, the dots, the probe and the legend show one value at a time.
+// Link speed is the rate Android reported at each point. MCS is worked out
+// from that rate with the 802.11 formula (mcs.dart), so it is an estimate.
+// A point without the value is left out of that layer.
+
+enum MapMetric { signal, speed, mcs }
+
+// Log scale: Wi-Fi rates span 6 Mbps to over 1 Gbps
+const List<(double, Color)> _speedStops = [
+  (1000.0, Color(0xFF00873D)),
+  (400.0, Color(0xFF4CAF50)),
+  (160.0, Color(0xFFFFEB3B)),
+  (63.0, Color(0xFFFF9800)),
+  (25.0, Color(0xFFF44336)),
+  (10.0, Color(0xFF8E0000)),
+];
+
+// 1024-QAM (10–11), 256-QAM (8–9), 64-QAM (5–7), 16-QAM (3–4), BPSK/QPSK (0–2)
+const List<(double, Color)> _mcsStops = [
+  (11.0, Color(0xFF00873D)),
+  (9.0, Color(0xFF4CAF50)),
+  (7.0, Color(0xFFFFEB3B)),
+  (5.0, Color(0xFFFF9800)),
+  (3.0, Color(0xFFF44336)),
+  (0.0, Color(0xFF8E0000)),
+];
+
+final _mcsOf = Expando<McsEstimate>();
+final _noMcs = Expando<bool>();
+
+/// MCS worked out from the point's link speed, standard and channel width;
+/// null when the speed is unknown, the link is legacy 802.11a/b/g (or ad), or
+/// no MCS gives that speed. Surveys saved before the MCS layer have no
+/// standard or width, so their estimate tries the newest standard first.
+McsEstimate? pointMcs(SignalPoint p) {
+  final cached = _mcsOf[p];
+  if (cached != null || _noMcs[p] == true) return cached;
+  final mbps = p.linkMbps;
+  final code = p.standardCode;
+  final estimate = mbps == null || (code != null && phyFromStandardCode(code) == null)
+      ? null
+      : estimateMcs(
+          mbps,
+          negotiated: phyFromStandardCode(code),
+          apWidthMhz: p.widthMhz,
+          frequencyMhz: p.frequencyMhz,
+        );
+  if (estimate == null) {
+    _noMcs[p] = true;
+  } else {
+    _mcsOf[p] = estimate;
+  }
+  return estimate;
+}
+
+extension MapMetricScale on MapMetric {
+  /// Legend title and menu item
+  String get title => switch (this) {
+        MapMetric.signal => 'Signal (dBm)',
+        MapMetric.speed => 'Link speed (Mbps)',
+        MapMetric.mcs => 'MCS (estimated)',
+      };
+
+  /// Words at the two ends of the legend
+  (String, String) get ends => switch (this) {
+        MapMetric.signal => ('Strong', 'Weak'),
+        MapMetric.speed => ('Fast', 'Slow'),
+        MapMetric.mcs => ('High', 'Low'),
+      };
+
+  List<(double, Color)> get _stops => switch (this) {
+        MapMetric.signal => _colorStops,
+        MapMetric.speed => _speedStops,
+        MapMetric.mcs => _mcsStops,
+      };
+
+  bool get _log => this == MapMetric.speed;
+
+  List<double> get ticks => switch (this) {
+        MapMetric.signal => const [-30, -40, -50, -60, -70, -80, -90],
+        MapMetric.speed => const [1000, 500, 200, 100, 50, 20, 10],
+        MapMetric.mcs => const [11, 9, 7, 5, 3, 0],
+      };
+
+  /// The point's value on this layer, or null when it has none.
+  double? valueOf(SignalPoint p) => switch (this) {
+        MapMetric.signal => p.rssi,
+        MapMetric.speed => p.linkMbps?.toDouble(),
+        MapMetric.mcs => pointMcs(p)?.best.mcs.toDouble(),
+      };
+
+  Color color(double value) => _scaleColor(_stops, value, logScale: _log);
+
+  /// Where `value` sits on the legend bar: 0 at the best end, 1 at the worst.
+  double fraction(double value) {
+    double t(double v) => _log ? log(v) : v;
+    final best = t(_stops.first.$1);
+    final worst = t(_stops.last.$1);
+    return ((best - t(value)) / (best - worst)).clamp(0.0, 1.0);
+  }
+
+  LinearGradient get gradient => LinearGradient(
+        colors: [for (final (_, c) in _stops) c],
+        stops: [for (final (v, _) in _stops) fraction(v)],
+      );
+
+  /// The value as the probe shows it, e.g. "-62 dBm", "433 Mbps", "MCS 7".
+  String format(double value) => switch (this) {
+        MapMetric.signal => '${value.round()} dBm',
+        MapMetric.speed => '${value.round()} Mbps',
+        MapMetric.mcs => 'MCS ${value.round()}',
+      };
+
+  /// The probe's second line: quality band, or the modulation of the MCS.
+  String describe(double value) => switch (this) {
+        MapMetric.signal => rssiQuality(value),
+        MapMetric.speed => 'Link speed',
+        MapMetric.mcs => mcsModulation(value.round()),
+      };
+}
+
+/// The points that have a value on `metric`, and their values.
+({List<SignalPoint> points, List<double> values}) metricValues(
+    List<SignalPoint> points, MapMetric metric) {
+  final kept = <SignalPoint>[];
+  final values = <double>[];
+  for (final p in points) {
+    final v = metric.valueOf(p);
+    if (v == null) continue;
+    kept.add(p);
+    values.add(v);
+  }
+  return (points: kept, values: values);
+}
 
 // Inverse Distance Weighting (power 2). `aspect` = height / width, so distances
 // are measured in real proportions on non-square floor plans.
@@ -64,6 +201,23 @@ double interpolateRssi(List<SignalPoint> points, double rx, double ry, double as
     if (d2 < 1e-8) return p.rssi;
     final w = 1 / d2;
     valueSum += w * p.rssi;
+    weightSum += w;
+  }
+  return valueSum / weightSum;
+}
+
+/// [interpolateRssi] for any layer: `values[i]` belongs to `points[i]`.
+double interpolateValue(
+    List<SignalPoint> points, List<double> values, double rx, double ry, double aspect) {
+  double weightSum = 0, valueSum = 0;
+  for (var i = 0; i < points.length; i++) {
+    final p = points[i];
+    final dx = rx - p.x;
+    final dy = (ry - p.y) * aspect;
+    final d2 = dx * dx + dy * dy;
+    if (d2 < 1e-8) return values[i];
+    final w = 1 / d2;
+    valueSum += w * values[i];
     weightSum += w;
   }
   return valueSum / weightSum;
@@ -109,7 +263,9 @@ double nearestPointDistance(List<SignalPoint> points, double rx, double ry, doub
 class HeatmapPainter extends CustomPainter {
   final List<SignalPoint> points;
   final double? reach;
-  HeatmapPainter(List<SignalPoint> points, {this.reach}) : points = List.unmodifiable(points);
+  final MapMetric metric;
+  HeatmapPainter(List<SignalPoint> points, {this.reach, this.metric = MapMetric.signal})
+      : points = List.unmodifiable(points);
 
   static const _cols = 60;
   // Past the reach, the colour turns grey over this share of it, which keeps
@@ -118,6 +274,7 @@ class HeatmapPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final (:points, :values) = metricValues(this.points, metric);
     if (points.isEmpty || size.isEmpty) return;
     final aspect = size.height / size.width;
     final rows = max(1, min(200, (_cols * aspect).round()));
@@ -133,7 +290,7 @@ class HeatmapPainter extends CustomPainter {
         final rx = i / _cols;
         positions[n * 2] = rx * size.width;
         positions[n * 2 + 1] = ry * size.height;
-        var color = rssiColor(interpolateRssi(points, rx, ry, aspect));
+        var color = metric.color(interpolateValue(points, values, rx, ry, aspect));
         if (reach != null) {
           final past = nearestPointDistance(points, rx, ry, aspect) - reach;
           if (past > 0) {
@@ -173,7 +330,8 @@ class HeatmapPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(HeatmapPainter old) => !listEquals(old.points, points) || old.reach != reach;
+  bool shouldRepaint(HeatmapPainter old) =>
+      !listEquals(old.points, points) || old.reach != reach || old.metric != metric;
 }
 
 // ── Grid overlay ─────────────────────────────────────────────────────────────
@@ -309,6 +467,7 @@ class SignalProbe extends StatelessWidget {
   final Size size;
   final double? widthMeters;
   final double? reach; // as in HeatmapPainter: further away is not measured
+  final MapMetric metric;
 
   const SignalProbe({
     super.key,
@@ -317,6 +476,7 @@ class SignalProbe extends StatelessWidget {
     required this.size,
     this.widthMeters,
     this.reach,
+    this.metric = MapMetric.signal,
   });
 
   @override
@@ -325,15 +485,17 @@ class SignalProbe extends StatelessWidget {
     final px = rel.dx * size.width;
     final py = rel.dy * size.height;
     final aspect = size.height / size.width;
-    final rssi = points.isEmpty ? null : interpolateRssi(points, rel.dx, rel.dy, aspect);
+    final (:points, :values) = metricValues(this.points, metric);
+    final value =
+        points.isEmpty ? null : interpolateValue(points, values, rel.dx, rel.dy, aspect);
     final nearest = points.isEmpty ? null : nearestPointDistance(points, rel.dx, rel.dy, aspect);
     final reach = this.reach;
     final far = nearest != null && reach != null && nearest > reach;
     final width = widthMeters;
-    final String? detail = rssi == null
+    final String? detail = value == null
         ? null
         : !far
-            ? rssiQuality(rssi)
+            ? metric.describe(value)
             : width != null && width > 0
                 ? 'Nearest point ${(nearest * width).toStringAsFixed(1)} m'
                 : 'Far from the points';
@@ -371,13 +533,15 @@ class SignalProbe extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      rssi == null
-                          ? 'No data yet'
+                      value == null
+                          ? metric == MapMetric.signal || this.points.isEmpty
+                              ? 'No data yet'
+                              : 'No ${metric == MapMetric.mcs ? 'MCS' : 'link speed'}'
                           : far
                               ? 'Not measured'
-                              : '${rssi.round()} dBm',
+                              : metric.format(value),
                       style: TextStyle(
-                        color: rssi != null && !far ? rssiColor(rssi) : Colors.white,
+                        color: value != null && !far ? metric.color(value) : Colors.white,
                         fontSize: 16,
                         fontWeight: FontWeight.bold,
                       ),
@@ -466,16 +630,50 @@ class MapLayerBar extends StatelessWidget {
 }
 
 // ── Continuous colour-bar legend ─────────────────────────────────────────────
+// With `onMetricChanged`, its title is a menu that picks the map layer.
 
 class HeatmapLegend extends StatelessWidget {
   final Widget? trailing;
-  const HeatmapLegend({super.key, this.trailing});
-
-  static const ticks = [-30, -40, -50, -60, -70, -80, -90];
+  final MapMetric metric;
+  final ValueChanged<MapMetric>? onMetricChanged;
+  const HeatmapLegend({
+    super.key,
+    this.trailing,
+    this.metric = MapMetric.signal,
+    this.onMetricChanged,
+  });
 
   @override
   Widget build(BuildContext context) {
     final grey = Colors.grey.shade600;
+    final (high, low) = metric.ends;
+    final onChanged = onMetricChanged;
+    const titleStyle = TextStyle(fontSize: 10, fontWeight: FontWeight.w600);
+    final Widget title = onChanged == null
+        ? Text(metric.title, style: titleStyle)
+        : PopupMenuButton<MapMetric>(
+            tooltip: 'Map layer',
+            initialValue: metric,
+            onSelected: onChanged,
+            itemBuilder: (_) => [
+              for (final m in MapMetric.values) PopupMenuItem(value: m, child: Text(m.title)),
+            ],
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(8, 2, 2, 2),
+              decoration: BoxDecoration(
+                color: Colors.grey.shade100,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.grey.shade300),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(metric.title, style: titleStyle),
+                  const Icon(Icons.arrow_drop_down, size: 16),
+                ],
+              ),
+            ),
+          );
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
       decoration: BoxDecoration(
@@ -491,12 +689,11 @@ class HeatmapLegend extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    Text('Strong', style: TextStyle(fontSize: 10, color: grey)),
+                    Text(high, style: TextStyle(fontSize: 10, color: grey)),
                     const Spacer(),
-                    const Text('Signal (dBm)',
-                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600)),
+                    title,
                     const Spacer(),
-                    Text('Weak', style: TextStyle(fontSize: 10, color: grey)),
+                    Text(low, style: TextStyle(fontSize: 10, color: grey)),
                   ],
                 ),
                 const SizedBox(height: 4),
@@ -504,16 +701,23 @@ class HeatmapLegend extends StatelessWidget {
                   height: 10,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(3),
-                    gradient: rssiLegendGradient,
+                    gradient: metric.gradient,
                   ),
                 ),
                 const SizedBox(height: 2),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    for (final t in ticks)
-                      Text('$t', style: TextStyle(fontSize: 9, color: grey)),
-                  ],
+                // Each tick sits at its place on the bar; the end ones line
+                // up with the bar's ends
+                SizedBox(
+                  height: 12,
+                  child: Stack(
+                    children: [
+                      for (final t in metric.ticks)
+                        Align(
+                          alignment: Alignment(metric.fraction(t) * 2 - 1, 0),
+                          child: Text(_fmtTick(t), style: TextStyle(fontSize: 9, color: grey)),
+                        ),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -526,4 +730,6 @@ class HeatmapLegend extends StatelessWidget {
       ),
     );
   }
+
+  static String _fmtTick(double v) => v.round().toString();
 }

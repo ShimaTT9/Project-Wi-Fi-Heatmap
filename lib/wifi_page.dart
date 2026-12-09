@@ -304,13 +304,7 @@ class _WifiPageState extends State<WifiPage> {
     );
   }
 
-  Phy? _phy(int? standardCode) => switch (standardCode) {
-        4 => Phy.ht,
-        5 => Phy.vht,
-        6 => Phy.he,
-        8 => Phy.eht,
-        _ => null,
-      };
+  Phy? _phy(int? standardCode) => phyFromStandardCode(standardCode);
 
   String _streamsLabel(int n) => '$n stream${n > 1 ? 's' : ''}';
 

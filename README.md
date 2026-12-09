@@ -27,6 +27,7 @@ It was developed as the senior project *Wireless Signal Strength Mapping and Dea
 - Import a floor plan (PNG or JPG) and optionally set its scale to turn the grid into metres: mark two points a known distance apart, such as the ends of a wall, dragging them into place under a magnifier, and enter that distance; type the plan's real width; or, for a plan drawn to scale, enter how many centimetres one pixel stands for.
 - **Tap to measure:** the app waits for a fresh RSSI reading, collects readings for 3 s and stores their median together with the access point they came from.
 - Smooth IDW heatmap on a continuous −30 to −90 dBm scale, switchable heatmap and grid layers, and a long-press probe that shows the interpolated value at any spot.
+- **Map layers:** the legend's title switches the heatmap, the dots and the probe between signal (dBm), link speed (Mbps, on a log scale) and MCS. The MCS is worked out from each point's link speed with the 802.11 rate formula, using the negotiated Wi-Fi standard and the AP's channel width saved with the point; surveys saved before this layer have neither, so their estimate tries the newest standard first.
 - **Measured area only:** a third layer chip greys out the floor more than 3 m from every point (15% of the plan's width until the scale is set), so the heatmap does not claim coverage far from any measurement. The probe shows "Not measured" there, with the distance to the nearest point.
 - An alert when the phone roams to another access point; a point never mixes readings from two access points.
 - **Access points:** once the points come from two or more APs, an AP chip above the map shows one AP's points and heatmap at a time. Arrow badges mark the points where the phone switched to another AP.
@@ -249,7 +250,8 @@ flutter test
 
 - Android lets a foreground app start only 4 Wi-Fi scans in 2 minutes. The app requests a scan every 30 s; between scans the list shows the latest results.
 - Channel utilization and the negotiated Wi-Fi standard need Android 11, and utilization appears only for access points that broadcast the BSS Load element.
-- The MCS is an estimate: some link speeds fit more than one combination, such as 390 Mbps at 80 MHz.
+- The MCS is an estimate: some link speeds fit more than one combination, such as 390 Mbps at 80 MHz. On the map, the channel width comes from the scan results Android already holds, so a point may have no width when the AP is not in them; the estimate then allows any width.
+- There is no channel utilization layer: utilization needs a Wi-Fi scan at every point, and Android allows only 4 scans in 2 minutes.
 - PDR error grows with the distance walked: every step counts as one stride, although steps shorten at turns and when slowing down, and steel or electronics can bend the compass. The phone must point in the walking direction; tap the true position to correct drift.
 - Steps are recognised by the phone's up-and-down motion, so stamping in place at a walking rhythm counts as walking. Running moves the phone as hard as shaking does and is not counted; walk at a normal pace.
 - Android stops sending sensor data to apps in the background, so the Tracker stops counting steps if the screen turns off.
@@ -262,7 +264,7 @@ flutter test
 
 ## Roadmap
 
-- More map layers, such as link speed and access point coverage
+- More map layers, such as access point coverage
 
 ## Acknowledgements
 

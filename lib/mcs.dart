@@ -46,6 +46,19 @@ int _maxMcs(Phy phy) => switch (phy) {
       Phy.eht => 13,
     };
 
+/// WifiInfo / ScanResult Wi-Fi standard code → PHY; null for legacy 802.11a/b/g,
+/// 802.11ad and unknown, which have no MCS in this model.
+Phy? phyFromStandardCode(int? code) => switch (code) {
+      4 => Phy.ht,
+      5 => Phy.vht,
+      6 => Phy.he,
+      8 => Phy.eht,
+      _ => null,
+    };
+
+/// Modulation and coding rate of an MCS index, e.g. "64-QAM 5/6".
+String mcsModulation(int mcs) => _modulations[mcs.clamp(0, _modulations.length - 1)];
+
 String phyLabel(Phy phy) => switch (phy) {
       Phy.ht => 'Wi-Fi 4',
       Phy.vht => 'Wi-Fi 5',

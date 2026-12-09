@@ -404,11 +404,11 @@ double _legend(Canvas canvas, double y, Color grey) {
   );
   y += 12;
 
-  const ticks = HeatmapLegend.ticks;
+  final ticks = MapMetric.signal.ticks;
   var tickHeight = 0.0;
   for (var i = 0; i < ticks.length; i++) {
     final t = i / (ticks.length - 1);
-    tickHeight = _text(canvas, '${ticks[i]}', Offset(_pad + _contentWidth * t, y),
+    tickHeight = _text(canvas, '${ticks[i].round()}', Offset(_pad + _contentWidth * t, y),
         size: 9, color: grey, anchor: t);
   }
   return y + tickHeight;

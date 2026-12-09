@@ -496,6 +496,10 @@ const List<GuideBlock> _mapper = [
   GuideHeading('Tools on the map'),
   GuideBullets([
     'Long-press anywhere on the plan to see the estimated signal at that spot.',
+    'Tap the title of the colour bar under the map, **Signal (dBm)**, to switch the map to '
+        '**Link speed** or **MCS**. Both come from the link speed Android reports at each '
+        'dot; the MCS is worked out from it, so it is an estimate. Dots without the value '
+        'are grey.',
     'The arrow at the top removes the last dot, or cancels a measurement in progress. The '
         'bin removes every dot.',
     '**Grid**, **Heatmap** and **3 m** switch the layers on and off. With **3 m** on, floor '
@@ -602,6 +606,8 @@ List<GuideBlock> _results() => [
             'drop than the map shows. Turn **Heatmap** off to see only the measured dots.',
         'More dots give a truer map. Measure again around a dead zone that only one dot '
             'shows.',
+        'With **Link speed** or **MCS** picked under the map, green is fast and red is slow. '
+            'The summary and the reports always use the signal.',
       ]),
       const GuideHeading('Summary'),
       const GuideText('Open it with the chart icon at the top of the Mapper or Tracker. The '

@@ -33,6 +33,7 @@ class _MapperPageState extends State<MapperPage> {
   bool _showGrid = true;
   bool _showHeatmap = true;
   bool _measuredOnly = true; // grey beyond the reach of the points
+  MapMetric _metric = MapMetric.signal; // what the heatmap, dots and legend show
   Offset? _probe; // long-press inspection point, relative 0–1 coords
   double? _floorWidthMeters;
   TwoPointScale? _scalePick; // set while the scale's two points are placed
@@ -323,6 +324,12 @@ class _MapperPageState extends State<MapperPage> {
     return 'RSSI: ${link.rssi} dBm$ap — tap to record, long-press to inspect';
   }
 
+  // Grey when the point has no value on the chosen layer
+  Color _dotColor(SignalPoint p) {
+    final v = _metric.valueOf(p);
+    return v == null ? kNotMeasuredColor : _metric.color(v);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -446,7 +453,11 @@ class _MapperPageState extends State<MapperPage> {
           ),
 
           // ── Legend ────────────────────────────────────────────────────
-          if (_imageBytes != null) const HeatmapLegend(),
+          if (_imageBytes != null)
+            HeatmapLegend(
+              metric: _metric,
+              onMetricChanged: (m) => setState(() => _metric = m),
+            ),
         ],
       ),
       floatingActionButton: _imageBytes == null
@@ -551,7 +562,8 @@ class _MapperPageState extends State<MapperPage> {
                         child: RepaintBoundary(
                           child: Opacity(
                             opacity: kHeatmapOpacity,
-                            child: CustomPaint(painter: HeatmapPainter(shown, reach: reach)),
+                            child: CustomPaint(
+                                painter: HeatmapPainter(shown, reach: reach, metric: _metric)),
                           ),
                         ),
                       ),
@@ -572,7 +584,7 @@ class _MapperPageState extends State<MapperPage> {
                           width: 14,
                           height: 14,
                           decoration: BoxDecoration(
-                            color: rssiColor(p.rssi),
+                            color: _dotColor(p),
                             shape: BoxShape.circle,
                             border: Border.all(color: Colors.white, width: 2),
                             boxShadow: const [
@@ -614,6 +626,7 @@ class _MapperPageState extends State<MapperPage> {
                         size: size,
                         widthMeters: _floorWidthMeters,
                         reach: reach,
+                        metric: _metric,
                       ),
                   ],
                 ),

@@ -21,6 +21,29 @@ class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.example.my_first_app/wifi"
     private val FILES_CHANNEL = "com.example.my_first_app/files"
 
+    // Channel width of the connected AP for getLinkInfo, read from the scan
+    // results Android already holds (no new scan). Looked up again on a roam,
+    // or after 10 s while the AP is missing from them.
+    private var widthBssid: String? = null
+    private var widthCode = -1
+    private var widthAt = 0L
+
+    private fun connectedWidth(wifiManager: WifiManager, bssid: String?): Int {
+        if (bssid == null || bssid == "02:00:00:00:00:00") return -1
+        val now = System.currentTimeMillis()
+        if (bssid != widthBssid || (widthCode < 0 && now - widthAt > 10_000)) {
+            widthBssid = bssid
+            widthAt = now
+            widthCode = try {
+                wifiManager.scanResults.firstOrNull { it.BSSID?.lowercase() == bssid }
+                    ?.channelWidth ?: -1
+            } catch (e: SecurityException) {
+                -1
+            }
+        }
+        return widthCode
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
@@ -86,6 +109,8 @@ class MainActivity : FlutterActivity() {
                                     "standard" to
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) info.wifiStandard
                                         else -1,
+                                    // ScanResult channel width code (0 = 20 MHz … 5 = 320 MHz), -1 if unknown
+                                    "width" to connectedWidth(wifiManager, info.bssid?.lowercase()),
                                 )
                             )
                         }

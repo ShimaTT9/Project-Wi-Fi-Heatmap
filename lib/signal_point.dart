@@ -18,6 +18,10 @@ class SignalPoint {
   final String? bssid;
   final int? frequencyMhz;
   final int? linkMbps;
+  // For the MCS estimate: the Wi-Fi standard code of the link
+  // (WifiInfo.getWifiStandard, Android 11+) and the AP's channel width
+  final int? standardCode;
+  final int? widthMhz;
 
   // How many readings were combined into [rssi], and their range
   final int readings;
@@ -36,6 +40,8 @@ class SignalPoint {
     this.bssid,
     this.frequencyMhz,
     this.linkMbps,
+    this.standardCode,
+    this.widthMhz,
     this.readings = 1,
     this.rssiMin,
     this.rssiMax,
@@ -63,6 +69,8 @@ class SignalPoint {
       bssid: last.bssid,
       frequencyMhz: last.frequencyMhz,
       linkMbps: last.linkMbps,
+      standardCode: last.standardCode,
+      widthMhz: channelWidthMhz(last.widthCode),
       readings: values.length,
       rssiMin: values.reduce(min),
       rssiMax: values.reduce(max),
@@ -81,6 +89,8 @@ class SignalPoint {
         bssid: bssid,
         frequencyMhz: frequencyMhz,
         linkMbps: linkMbps,
+        standardCode: standardCode,
+        widthMhz: widthMhz,
         readings: readings,
         rssiMin: rssiMin,
         rssiMax: rssiMax,
@@ -98,14 +108,16 @@ class SignalPoint {
       other.bssid == bssid &&
       other.frequencyMhz == frequencyMhz &&
       other.linkMbps == linkMbps &&
+      other.standardCode == standardCode &&
+      other.widthMhz == widthMhz &&
       other.readings == readings &&
       other.rssiMin == rssiMin &&
       other.rssiMax == rssiMax &&
       other.geo == geo;
 
   @override
-  int get hashCode => Object.hash(
-      x, y, rssi, time, ssid, bssid, frequencyMhz, linkMbps, readings, rssiMin, rssiMax, geo);
+  int get hashCode => Object.hash(x, y, rssi, time, ssid, bssid, frequencyMhz, linkMbps,
+      standardCode, widthMhz, readings, rssiMin, rssiMax, geo);
 }
 
 /// Collects readings at the spot the user tapped in the Mapper.

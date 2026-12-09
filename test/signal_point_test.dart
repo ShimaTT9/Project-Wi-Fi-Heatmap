@@ -15,6 +15,8 @@ void main() {
         frequencyMhz: 5180,
         ssid: 'PSU WiFi',
         bssid: bssid,
+        standardCode: 5,
+        widthCode: 2,
       );
 
   group('SignalPoint.fromReadings', () {
@@ -29,6 +31,11 @@ void main() {
       expect(p.ssid, 'PSU WiFi');
       expect(p.frequencyMhz, 5180);
       expect(p.linkMbps, 433);
+      expect(p.standardCode, 5);
+      expect(p.widthMhz, 80);
+      final moved = p.movedTo(0.5, 0.6);
+      expect(moved.standardCode, 5);
+      expect(moved.widthMhz, 80);
     });
 
     test('a roam mid-measurement keeps only the readings of the new AP', () {

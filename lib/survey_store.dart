@@ -185,6 +185,8 @@ Map<String, dynamic> _pointToJson(SignalPoint p) => {
       'bssid': p.bssid,
       'frequencyMhz': p.frequencyMhz,
       'linkMbps': p.linkMbps,
+      'standard': p.standardCode,
+      'widthMhz': p.widthMhz,
       'readings': p.readings,
       'rssiMin': p.rssiMin,
       'rssiMax': p.rssiMax,
@@ -211,6 +213,9 @@ SignalPoint _pointFromJson(Map<String, dynamic> j) {
     bssid: j['bssid'] as String?,
     frequencyMhz: j['frequencyMhz'] as int?,
     linkMbps: j['linkMbps'] as int?,
+    // Missing in surveys saved before the MCS layer
+    standardCode: j['standard'] as int?,
+    widthMhz: j['widthMhz'] as int?,
     readings: j['readings'] as int,
     rssiMin: j['rssiMin'] as int?,
     rssiMax: j['rssiMax'] as int?,

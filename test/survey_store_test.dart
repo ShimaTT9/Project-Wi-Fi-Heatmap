@@ -20,6 +20,8 @@ void main() {
     bssid: '94:64:24:c8:6a:20',
     frequencyMhz: 5220,
     linkMbps: 433,
+    standardCode: 6,
+    widthMhz: 80,
     readings: 4,
     rssiMin: -64,
     rssiMax: -59,
@@ -120,6 +122,21 @@ void main() {
         throwsA(isA<FormatException>()
             .having((e) => e.message, 'message', contains('newer version'))),
       );
+    });
+
+    test('a survey saved before the MCS layer opens without standard and width', () {
+      final json = jsonDecode(utf8.decode(
+              ZipDecoder().decodeBytes(encodeSurvey(mapper())).find('survey.json')!.content))
+          as Map<String, dynamic>;
+      for (final p in json['points'] as List) {
+        (p as Map<String, dynamic>)
+          ..remove('standard')
+          ..remove('widthMhz');
+      }
+      final points = decodeSurvey(zipOf(json)).points;
+      expect(points.first.linkMbps, 433);
+      expect(points.first.standardCode, isNull);
+      expect(points.first.widthMhz, isNull);
     });
 
     test('a Tracker survey whose points do not match the path is refused', () {

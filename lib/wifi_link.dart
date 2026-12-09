@@ -15,6 +15,9 @@ class LinkSample {
   final String? ssid; // null when Android hides it (no location permission)
   final String? bssid; // lower case; null when Android hides it
   final int? standardCode; // WifiInfo.getWifiStandard(), Android 11+
+  // ScanResult channel width code of the connected AP, from the scan results
+  // Android already holds (no new scan); null when the AP is not in them
+  final int? widthCode;
 
   const LinkSample({
     required this.time,
@@ -24,6 +27,7 @@ class LinkSample {
     this.ssid,
     this.bssid,
     this.standardCode,
+    this.widthCode,
   });
 
   /// Parses the result of the native `getLinkInfo` call; null when the phone
@@ -41,6 +45,7 @@ class LinkSample {
       ssid: normalizeSsid(info['ssid'] as String?),
       bssid: normalizeBssid(info['bssid'] as String?),
       standardCode: positive(info['standard']),
+      widthCode: switch (info['width']) { int w when w >= 0 => w, _ => null },
     );
   }
 
@@ -52,6 +57,7 @@ class LinkSample {
         ssid: this.ssid ?? ssid,
         bssid: this.bssid ?? bssid,
         standardCode: standardCode,
+        widthCode: widthCode,
       );
 }
 

@@ -39,6 +39,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
   bool _showGrid = true;
   bool _showHeatmap = true;
   bool _measuredOnly = true; // grey beyond the reach of the points
+  MapMetric _metric = MapMetric.signal; // what the heatmap, dots and legend show
   Offset? _probe; // long-press inspection point, relative 0–1 coords
 
   // Indoor PDR (pedestrian dead reckoning) tracking state
@@ -675,6 +676,12 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
         measuredOnly: _measuredOnly,
       );
 
+  // Grey when the point has no value on the chosen layer
+  Color _dotColor(SignalPoint p) {
+    final v = _metric.valueOf(p);
+    return v == null ? kNotMeasuredColor : _metric.color(v);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -800,6 +807,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
           // ── Legend + walk button (in one row so nothing overlaps) ─────
           if (_imageBytes != null)
             HeatmapLegend(
+              metric: _metric,
+              onMetricChanged: (m) => setState(() => _metric = m),
               trailing: FilledButton.icon(
                 // The stride walk uses the step sensors until it ends
                 onPressed: _strideWalk == null ? _toggleWalking : null,
@@ -994,7 +1003,8 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                         child: RepaintBoundary(
                           child: Opacity(
                             opacity: kHeatmapOpacity,
-                            child: CustomPaint(painter: HeatmapPainter(shown, reach: reach)),
+                            child: CustomPaint(
+                                painter: HeatmapPainter(shown, reach: reach, metric: _metric)),
                           ),
                         ),
                       ),
@@ -1015,7 +1025,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                           width: 14,
                           height: 14,
                           decoration: BoxDecoration(
-                            color: rssiColor(p.rssi),
+                            color: _dotColor(p),
                             shape: BoxShape.circle,
                             border: Border.all(color: Colors.white, width: 2),
                             boxShadow: const [
@@ -1067,6 +1077,7 @@ class _TrackMapperPageState extends State<TrackMapperPage> {
                         size: size,
                         widthMeters: _floorWidthMeters,
                         reach: reach,
+                        metric: _metric,
                       ),
                   ],
                 ),
